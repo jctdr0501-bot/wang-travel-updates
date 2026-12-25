@@ -757,10 +757,10 @@ function adminPage(session, opts = {}) {
     }catch(err){document.getElementById('pushMsg').innerHTML='<div class="err">'+e(err.message)+'</div>';}
   }
   document.addEventListener('click',async e=>{
-    if(e.target.id==='pushEnable') enablePush();
+    if(e.target.id==='pushEnable'){e.target.disabled=true;document.getElementById('pushMsg').innerHTML='<div class="okbox">\u958B\u555F\u901A\u77E5\u4E2D\u2026</div>';enablePush().finally(()=>{e.target.disabled=false;});}
     if(e.target.id==='pushTest'){
-      try{const r=await api('POST','/api/admin/push/test',{});document.getElementById('pushMsg').innerHTML='<div class="okbox">\u6E2C\u8A66\u901A\u77E5\u5DF2\u9001\u51FA '+r.sent+' \u53F0'+(r.failed?'\uFF0C\u5931\u6557 '+r.failed+' \u53F0':'')+'</div>';}
-      catch(err){document.getElementById('pushMsg').innerHTML='<div class="err">'+e(err.message)+'</div>';}
+      e.target.disabled=true;document.getElementById('pushMsg').innerHTML='<div class="okbox">\u6E2C\u8A66\u901A\u77E5\u50B3\u9001\u4E2D\u2026</div>';try{const r=await api('POST','/api/admin/push/test',{});document.getElementById('pushMsg').innerHTML='<div class="okbox">\u6E2C\u8A66\u901A\u77E5\u5DF2\u9001\u51FA '+r.sent+' \u53F0'+(r.failed?'\uFF0C\u5931\u6557 '+r.failed+' \u53F0':'')+'</div>';}
+      catch(err){document.getElementById('pushMsg').innerHTML='<div class="err">'+e(err.message)+'</div>';}finally{e.target.disabled=false;}
     }
     if(e.target.id==='pushDisable'){
       try{
@@ -794,9 +794,7 @@ function adminPage(session, opts = {}) {
   }
   async function applyUpdate(){
     if(!pendingUpdateVersion) return;
-    if(!confirm('\u78BA\u5B9A\u7ACB\u5373\u66F4\u65B0\u5230 v'+pendingUpdateVersion+'\uFF1F
-\u66F4\u65B0\u4E2D\u5F8C\u53F0\u77ED\u66AB\u4E0D\u53EF\u7528\uFF08\u7D04\u6578\u5341\u79D2\uFF09\uFF0C\u5BA2\u4EBA\u540D\u55AE\u3001\u767B\u8A18\u3001\u63A5\u9001\u3001\u5BC6\u78BC\u8207\u8A2D\u5B9A\u90FD\u4E0D\u53D7\u5F71\u97FF\u3002
-\u82E5\u66F4\u65B0\u5931\u6557\u6703\u4FDD\u7559\u820A\u7248\uFF0C\u4E0D\u6703\u5F04\u58DE\u73FE\u6709\u7CFB\u7D71\u3002')) return;
+    if(!confirm('\u78BA\u5B9A\u7ACB\u5373\u66F4\u65B0\u5230 v'+pendingUpdateVersion+'\uFF1F\\n\u66F4\u65B0\u4E2D\u5F8C\u53F0\u77ED\u66AB\u4E0D\u53EF\u7528\uFF08\u7D04\u6578\u5341\u79D2\uFF09\uFF0C\u5BA2\u4EBA\u540D\u55AE\u3001\u767B\u8A18\u3001\u63A5\u9001\u3001\u5BC6\u78BC\u8207\u8A2D\u5B9A\u90FD\u4E0D\u53D7\u5F71\u97FF\u3002\\n\u82E5\u66F4\u65B0\u5931\u6557\u6703\u4FDD\u7559\u820A\u7248\uFF0C\u4E0D\u6703\u5F04\u58DE\u73FE\u6709\u7CFB\u7D71\u3002')) return;
     const box=document.getElementById('updateResult');
     const applyBtn=document.getElementById('updateApply');
     applyBtn.disabled=true; box.textContent='\u66F4\u65B0\u4E2D\uFF0C\u8ACB\u4E0D\u8981\u95DC\u9589\u9801\u9762\u2026';
