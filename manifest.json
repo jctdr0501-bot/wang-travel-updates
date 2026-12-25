@@ -1,9 +1,9 @@
 {
-  "version": "0.3.2",
-  "released_at": "2026-12-25T21:17:01.303Z",
-  "changelog": "修正推播傳送中卡住：推播服務逾時 8 秒自動結束、重新訂閱時清除同裝置舊訂閱",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.2.js",
-  "bundle_sha256": "7dc461580c9d65c9cdb6e1549d5387763a926577e0d265df1d11282c7b69e84e",
+  "version": "0.3.3",
+  "released_at": "2026-12-25T21:25:21.517Z",
+  "changelog": "意願登記護照與台胞證分開填寫：各自狀態與效期、各自自動判斷；含推播逾時修正",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.3.js",
+  "bundle_sha256": "b813345c66c7046cc7f560a8c52318b706dd879fe267753860517cd6d51d66dc",
   "migrations": [
     {
       "id": "0001_init",
@@ -12,7 +12,11 @@
     {
       "id": "0002_push_subscriptions",
       "sql": "CREATE TABLE IF NOT EXISTS push_subscriptions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  admin_id INTEGER NOT NULL REFERENCES admin_users(id),\n  endpoint TEXT NOT NULL UNIQUE,\n  p256dh TEXT NOT NULL,\n  auth TEXT NOT NULL,\n  events_json TEXT NOT NULL DEFAULT '[\"registration\",\"pickup\",\"contact\"]',\n  user_agent TEXT NOT NULL DEFAULT '',\n  last_success_at TEXT,\n  last_error TEXT,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_push_subscriptions_admin ON push_subscriptions(admin_id);\n"
+    },
+    {
+      "id": "0004_taiwan_permit",
+      "sql": "ALTER TABLE registrations ADD COLUMN taiwan_permit_status TEXT NOT NULL DEFAULT '';\nALTER TABLE registrations ADD COLUMN taiwan_permit_expiry TEXT;\nUPDATE form_fields SET label='護照狀態', is_core=1, updated_at=datetime('now') WHERE field_key='passport_status';\nUPDATE form_fields SET label='護照效期', is_core=1, updated_at=datetime('now') WHERE field_key='passport_expiry';\nINSERT OR IGNORE INTO form_fields(field_key,label,type,required,visible,sort_order,options_json,is_core,created_at,updated_at) VALUES\n('taiwan_permit_status','台胞證狀態','select',0,1,72,'[\"效期正常\",\"效期不足 6 個月\",\"已過期\",\"尚未辦證\",\"不確定\"]',1,datetime('now'),datetime('now')),\n('taiwan_permit_expiry','台胞證效期','date',0,1,74,'[]',1,datetime('now'),datetime('now'));\n"
     }
   ],
-  "signature": "8u8SrOIF/GBHhkW32aIll99y+V8dIGFgae6mAFLH/3D0KUmNfc5u3eTIEAYQbgQVVUNUI5OQiIyS/cF5y8brDg=="
+  "signature": "QYE2Yggl81nmsLANVCfS4zrSL68QS7WHkZrlRpYQBR1Myo/gS17izde0z8TARoSnQ0sBc4FewSUwBc2p6jslCw=="
 }
