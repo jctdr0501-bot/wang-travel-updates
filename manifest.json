@@ -1,9 +1,9 @@
 {
-  "version": "0.3.5",
-  "released_at": "2026-12-25T21:34:48.611Z",
-  "changelog": "最新行程可關聯完整行程介紹連結；登記防誤送、草稿保存、預填修改；護照台胞證分開填",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.5.js",
-  "bundle_sha256": "4c443a9423d85066dcc57dfa99032ea219bd478f437383aead7fe7d72921f574",
+  "version": "0.3.6",
+  "released_at": "2026-12-25T21:38:11.578Z",
+  "changelog": "修正資料庫更新失敗：新增欄位不用空字串預設值（D1 exec 解析問題），更新程式改逐句執行 migration；含行程連結與登記防誤送",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.6.js",
+  "bundle_sha256": "31b5b208b2f9aad971afb8560aefa32dbea076e13ca2b5977706d2c4c9278d15",
   "migrations": [
     {
       "id": "0001_init",
@@ -15,12 +15,12 @@
     },
     {
       "id": "0004_taiwan_permit",
-      "sql": "ALTER TABLE registrations ADD COLUMN taiwan_permit_status TEXT NOT NULL DEFAULT '';\nALTER TABLE registrations ADD COLUMN taiwan_permit_expiry TEXT;\nUPDATE form_fields SET label='護照狀態', is_core=1, updated_at=datetime('now') WHERE field_key='passport_status';\nUPDATE form_fields SET label='護照效期', is_core=1, updated_at=datetime('now') WHERE field_key='passport_expiry';\nINSERT OR IGNORE INTO form_fields(field_key,label,type,required,visible,sort_order,options_json,is_core,created_at,updated_at) VALUES\n('taiwan_permit_status','台胞證狀態','select',0,1,72,'[\"效期正常\",\"效期不足 6 個月\",\"已過期\",\"尚未辦證\",\"不確定\"]',1,datetime('now'),datetime('now')),\n('taiwan_permit_expiry','台胞證效期','date',0,1,74,'[]',1,datetime('now'),datetime('now'));\n"
+      "sql": "ALTER TABLE registrations ADD COLUMN taiwan_permit_status TEXT;\nALTER TABLE registrations ADD COLUMN taiwan_permit_expiry TEXT;\nUPDATE form_fields SET label='護照狀態', is_core=1, updated_at=datetime('now') WHERE field_key='passport_status';\nUPDATE form_fields SET label='護照效期', is_core=1, updated_at=datetime('now') WHERE field_key='passport_expiry';\nINSERT OR IGNORE INTO form_fields(field_key,label,type,required,visible,sort_order,options_json,is_core,created_at,updated_at) VALUES\n('taiwan_permit_status','台胞證狀態','select',0,1,72,'[\"效期正常\",\"效期不足 6 個月\",\"已過期\",\"尚未辦證\",\"不確定\"]',1,datetime('now'),datetime('now')),\n('taiwan_permit_expiry','台胞證效期','date',0,1,74,'[]',1,datetime('now'),datetime('now'));\n"
     },
     {
       "id": "0005_tour_itinerary_url",
-      "sql": "ALTER TABLE tours ADD COLUMN itinerary_url TEXT NOT NULL DEFAULT '';\n"
+      "sql": "ALTER TABLE tours ADD COLUMN itinerary_url TEXT;\n"
     }
   ],
-  "signature": "ALemJO1yOgYKIrVTzwJ4JPpffhuu5y1HkYGTNBw377wOvFzFQAXmqoBpvxhX/jJDB6C7CPn6b1X1Fvb94Pf3Dw=="
+  "signature": "9Wo6Vel/3MRQ++VKwJ/FqZX8t5bqG7QG2j9QjHEa69BjP2GSye0LMXf1l+CH3Lue1McjKmNLSK655A5pFYJzDg=="
 }
