@@ -1,9 +1,9 @@
 {
-  "version": "0.3.1",
-  "released_at": "2026-12-25T21:01:43.607Z",
-  "changelog": "修正後台整頁按鈕無反應（更新確認文字換行造成腳本錯誤）；接送連續儲存保留捲動位置；推播按鈕加傳送中回饋",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.1.js",
-  "bundle_sha256": "d86bdfd85e5a2328df59a2bcfdb4b284642874a5b5f959e925400afa34ea50ed",
+  "version": "0.3.2",
+  "released_at": "2026-12-25T21:17:01.303Z",
+  "changelog": "修正推播傳送中卡住：推播服務逾時 8 秒自動結束、重新訂閱時清除同裝置舊訂閱",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.2.js",
+  "bundle_sha256": "7dc461580c9d65c9cdb6e1549d5387763a926577e0d265df1d11282c7b69e84e",
   "migrations": [
     {
       "id": "0001_init",
@@ -14,5 +14,5 @@
       "sql": "CREATE TABLE IF NOT EXISTS push_subscriptions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  admin_id INTEGER NOT NULL REFERENCES admin_users(id),\n  endpoint TEXT NOT NULL UNIQUE,\n  p256dh TEXT NOT NULL,\n  auth TEXT NOT NULL,\n  events_json TEXT NOT NULL DEFAULT '[\"registration\",\"pickup\",\"contact\"]',\n  user_agent TEXT NOT NULL DEFAULT '',\n  last_success_at TEXT,\n  last_error TEXT,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_push_subscriptions_admin ON push_subscriptions(admin_id);\n"
     }
   ],
-  "signature": "IIgBzne4VvCfLWXL27n26f0ZS1FXFSZULbIo9TomgQj6T4OCp8o1C/7PjO7VcijuGnpjgvzxh7Vd+q6WiLn7DA=="
+  "signature": "8u8SrOIF/GBHhkW32aIll99y+V8dIGFgae6mAFLH/3D0KUmNfc5u3eTIEAYQbgQVVUNUI5OQiIyS/cF5y8brDg=="
 }
