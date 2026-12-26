@@ -1,9 +1,9 @@
 {
-  "version": "0.4.2",
-  "released_at": "2026-12-26T04:28:13.869Z",
-  "changelog": "完整行程介紹 PDF 直接上傳；接送表單每團專屬連結",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.2.js",
-  "bundle_sha256": "c50bae15a813ad8031008d17a8f1a02e0e31614937a8677bc953cfd23de96c23",
+  "version": "0.4.3",
+  "released_at": "2026-12-26T05:30:58.196Z",
+  "changelog": "v0.4.3 傳統送機表/接機表 Excel、回程接機不排每位客人時間（機場集合上車依序送達）、接送順序可人工調整、團別配車表表頭欄位",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.3.js",
+  "bundle_sha256": "bccadc2adcadba360e416688740bb798dd8494e0ea0a783b9cf01e176c079a8d",
   "migrations": [
     {
       "id": "0001_init",
@@ -123,7 +123,29 @@
       "statements": [
         "ALTER TABLE google_pickup_imports ADD COLUMN tour_code TEXT NOT NULL DEFAULT ''"
       ]
+    },
+    {
+      "id": "0014_pickup_sheet_fields",
+      "sql": "ALTER TABLE tours ADD COLUMN pickup_contact_name TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN pickup_contact_phone TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN pickup_fax TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN pickup_airport TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN out_airline TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN out_flight_no TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN out_route TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN out_flight_time TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN airport_report_time TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN back_airline TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN back_flight_no TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN back_route TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN back_flight_time TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN pickup_vehicle_type TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN self_arrive_info TEXT NOT NULL DEFAULT ''\nALTER TABLE pickup_requests ADD COLUMN sort_order INTEGER",
+      "statements": [
+        "ALTER TABLE tours ADD COLUMN pickup_contact_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN pickup_contact_phone TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN pickup_fax TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN pickup_airport TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN out_airline TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN out_flight_no TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN out_route TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN out_flight_time TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN airport_report_time TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN back_airline TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN back_flight_no TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN back_route TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN back_flight_time TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN pickup_vehicle_type TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN self_arrive_info TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE pickup_requests ADD COLUMN sort_order INTEGER"
+      ]
     }
   ],
-  "signature": "9RbpZ19d5taYt5Pm+yYpX9n3yKxjpbMOSt+2IPywKX5sH2nIZ6oxEITvauShgip2gb6w2C+UB6ZGIxH7u/IRDQ=="
+  "signature": "2V/LO9c6yKP9Pf9BlkmcyPGn6FAprC26RcErbiAGVpKly7WyD+WCjSm21cljI+FyP8YspEapS4D2+QfGvGcJDw=="
 }
