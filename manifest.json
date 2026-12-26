@@ -1,9 +1,9 @@
 {
-  "version": "0.7.8",
-  "released_at": "2026-12-26T12:55:00.510Z",
-  "changelog": "手機後台資訊密度優化：分頁一列橫捲、凍結區縮小、登記名單卡片式、編輯全螢幕固定底部儲存取消",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.8.js",
-  "bundle_sha256": "0b25fca6851c88d00a6a88cfaedc86426ae942f458ce2760c3ba38aae4becbf3",
+  "version": "0.7.10",
+  "released_at": "2026-12-26T13:02:20.290Z",
+  "changelog": "用量提醒只留 LINE 用量，Cloudflare 帳戶用量說明整段拿掉",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.10.js",
+  "bundle_sha256": "b39ee4de36fc4a5211011cc5e02af18af35091f90c96a47844ed2263d0ffa8f7",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "Ik0/PlXtp5B/47ajGFr6mXjZSWJi9B9UqJJMAV8O2ElgFAhW6s4ZCRt5i8B5Ux6YjHR5Om1LR+S0yZIA9DKuCg=="
+  "signature": "lQYDWyTm7CbOWOgxfpn7PEiNtbGSubE5yizIK58FuSRJ9MFc+vWlv1MgWybJwluvhJYy45anixTs3b7fi0pADA=="
 }
