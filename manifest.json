@@ -1,9 +1,9 @@
 {
-  "version": "0.6.7",
-  "released_at": "2026-12-26T07:59:58.742Z",
-  "changelog": "開後台自動檢查更新：有新版跳橫幅提醒，點橫幅跳系統頁展開更新卡；已是最新或檢查失敗不打擾，爸爸帳號不跳。含 v0.6.6 全部內容。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.7.js",
-  "bundle_sha256": "acc26052a7d4efdb84e301f9a80df3ab1a68c226a5de6d74b8e747404fab0340",
+  "version": "0.7.1",
+  "released_at": "2026-12-26T12:00:59.392Z",
+  "changelog": "配車表單張傳統格式、航線顯示、報到時間紅字",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.1.js",
+  "bundle_sha256": "ae000ebbf79d4cef9507e44c122d1cdcf10864ae30336fff7eccc260715c70be",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "Vv5u5IZmhl/dSeedYBIju5tA74lwFRMyvuZFnBl4+QgTdm+hGGe8rpd9f/KvYKlB2QtMZ4tgRl99E2cBVK3aCA=="
+  "signature": "XzPg4ZHFG9plcLp8CvRcybJcme/6wJYfnBXg+Ji7tWTCupFf+EgTI4G6NKke+qU6s+BF7Vcbej1wr8k+tT/QCg=="
 }
