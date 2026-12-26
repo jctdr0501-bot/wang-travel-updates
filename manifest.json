@@ -1,9 +1,9 @@
 {
-  "version": "0.5.2",
-  "released_at": "2026-12-26T07:07:27.383Z",
-  "changelog": "v0.5.2 接送時間改 24 小時制（05:30／13:30，不分早晚；排車打數字自動補冒號，客人通知與配車表同步），含 v0.5.1 登記與接送刪除、接送編輯自行前往",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.5.2.js",
-  "bundle_sha256": "ca7d844b0bd5b257b4ab5f36959b413c2d869814f1477853b7390bdcffd4ee65",
+  "version": "0.5.3",
+  "released_at": "2026-12-26T07:09:13.881Z",
+  "changelog": "v0.5.3 行程 PDF 浮水印改每頁正中間一個、顏色更淡，不影響閱讀",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.5.3.js",
+  "bundle_sha256": "2c22e7e8735a61ebc7f262e31ec33f50eb61d26c6620472411e2db9c83e716e6",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "/VCTpGx20Zt10fu79cbd3aWHtV+jNk9Ey5wZEltvOl2VXDCjy9TyYzmyuU2RW6pPRUIOvX8DDe0GJw8bCa+8AQ=="
+  "signature": "tDJcxf0Py8Du514nwmZ+cyt8haoxJAYXoSVKb0eucr6eDTY6R7W4TlBVZW2ufFAEMEacNatb3xz+0vzUHQ/qDQ=="
 }
