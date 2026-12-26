@@ -1,9 +1,9 @@
 {
-  "version": "0.7.11",
-  "released_at": "2026-12-26T13:10:47.315Z",
-  "changelog": "手機後台全寬修正：內容貼齊螢幕不再只佔左半邊",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.11.js",
-  "bundle_sha256": "b2975ff8dec8b8e746cfeee4da2680aa9910300244b669651ce9b3ba421a2df7",
+  "version": "0.7.12",
+  "released_at": "2026-12-26T13:14:56.761Z",
+  "changelog": "新版通知更可靠：開後台、重新整理、切回前景都自動檢查，失敗下次重試；手機旅遊團按鈕文字不裁切。",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.12.js",
+  "bundle_sha256": "8b9facd56105dd44a382777d8073b0ad43afb6cf05a52782694c1d207de5426a",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "szU02osGrXtJOQ7Xk9HA3YcIkpE5G5Pw8XHMrUIzne2LejlyuxT8Qhf0ofW3/QMbr8df26h9AJ+QAzvrDhfvBA=="
+  "signature": "pw2nMQixtecXpucMAn6gUnd8xTXJyUGkc8Viqg10TIlTkMr5tNhsrrfxgBBvDU+KcobEtE+u3eCEeMCBh0KQBA=="
 }
