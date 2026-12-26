@@ -1,9 +1,9 @@
 {
-  "version": "0.4.8",
-  "released_at": "2026-12-26T06:54:49.140Z",
-  "changelog": "v0.4.8 登記名單排版改善（電話完整一行、住宿訂金編輯不擠壓、手機可橫捲）；含 v0.4.7 複製機場接送表單按鈕改名",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.8.js",
-  "bundle_sha256": "86adb916df3db30fc3d4aef77478eecef3644702530ec1db9bb18582f6032c2f",
+  "version": "0.5.2",
+  "released_at": "2026-12-26T07:07:27.383Z",
+  "changelog": "v0.5.2 接送時間改 24 小時制（05:30／13:30，不分早晚；排車打數字自動補冒號，客人通知與配車表同步），含 v0.5.1 登記與接送刪除、接送編輯自行前往",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.5.2.js",
+  "bundle_sha256": "ca7d844b0bd5b257b4ab5f36959b413c2d869814f1477853b7390bdcffd4ee65",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "dkrNvmfrEvN7atR1IzxxJwuzF+GYPCXqnliBNIfBZ8ql1/cwfykWlnfFEjM3BuTu8DsgBHUYnU2aI8X5HyWgAA=="
+  "signature": "/VCTpGx20Zt10fu79cbd3aWHtV+jNk9Ey5wZEltvOl2VXDCjy9TyYzmyuU2RW6pPRUIOvX8DDe0GJw8bCa+8AQ=="
 }
