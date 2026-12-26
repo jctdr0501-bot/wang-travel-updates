@@ -1,9 +1,9 @@
 {
-  "version": "0.4.4",
-  "released_at": "2026-12-26T06:23:39.713Z",
-  "changelog": "v0.4.4 配車表常用資訊（訂車人/電話/常用機場設定一次每團自動帶入，機場下拉桃園/松山/其他手動輸入，集合文字依機場產生，車種逐團選填，傳真移除）",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.4.js",
-  "bundle_sha256": "20e26ec023e1fb9bff9b49eb6bd04df643a897f8fc6963cf763d2785dea153ad",
+  "version": "0.4.5",
+  "released_at": "2026-12-26T06:42:07.067Z",
+  "changelog": "v0.4.5 住宿一鍵配對（名單未配對/由領隊安排可選同團客人一鍵互指，覆蓋原住宿需確認）、編輯登記指定同房欄位常駐顯示、手動新增登記按鈕文字簡化",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.5.js",
+  "bundle_sha256": "66966f3cd85aeb085db6e7cb986200231f270eaec9a115591d7a34d40c8f989a",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "7/PjccPp6NSdR9GZiYAtpeAV6DTtdy8KbxwyY2UkodKfhgQVFcVAdjcwhzf1CIUbZIovbXsniqztpmhbTCAfCw=="
+  "signature": "r+cGCjnVAaozu/LBnjtNg9WxsWUnH2pZqt5meLQqngQYkdokcsn8i98DytfUKr4R2bQLz//gp73GRqg/tiMGBA=="
 }
