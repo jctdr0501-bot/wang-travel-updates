@@ -1,9 +1,9 @@
 {
   "version": "0.3.9",
-  "released_at": "2026-12-26T03:24:14.443Z",
-  "changelog": "同行者完整資料、後台可編輯與手動登記、證件號碼、住宿分房需求、意願登記機場接送需求、Excel 勾選團別匯出",
+  "released_at": "2026-12-26T03:26:53.714Z",
+  "changelog": "同行者完整資料、後台可編輯與手動登記、證件號碼、住宿分房需求、意願登記機場接送需求、Excel 勾選團別匯出、客人導覽移除接送按鈕",
   "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.9.js",
-  "bundle_sha256": "634765d7ce7f655195df5ef5929ec255839c2f4de19a261467780058802b8a6a",
+  "bundle_sha256": "e133e695778e1fdbc8750695394e57d2fa12544e1be7be4df7e2d8f89e2b5a3a",
   "migrations": [
     {
       "id": "0001_init",
@@ -102,5 +102,5 @@
       ]
     }
   ],
-  "signature": "jK6T6c40Ar7hlXuceAXAChInsOHcNaX0ZkL9jNjJJChnQp3SzfeFuJvD8p0YAu29HoIw/PuUqsbzXyY4hhwGBQ=="
+  "signature": "N+46bbDDLMjrGRkLs8QxFXXDFpM6gvk0UDEIjCSK/FIy2HiBaNdqeNpVV2YtfB0x7Id//XoHegpTZSGKjwU+Bw=="
 }

@@ -304,7 +304,7 @@ label{display:block;font-weight:900;font-size:17px;margin:16px 0 7px}input,selec
 textarea{min-height:84px}.muted{color:#77665a;line-height:1.65}.badge{display:inline-block;background:#fff3d6;color:#8a5a12;border-radius:99px;padding:4px 10px;font-size:13px;font-weight:900}
 .badge.ok{background:#e7f4ec;color:#17663a}.badge.red{background:#fdecea;color:#a3242a}.big{font-size:28px;font-weight:900}.err{background:#fdecea;color:#8f1d22;border-radius:12px;padding:12px;font-weight:800}
 .okbox{background:#e7f4ec;color:#17663a;border-radius:12px;padding:12px;font-weight:800}.warnbox{background:#fff3d6;color:#7a4b08;border-radius:12px;padding:12px;font-weight:800;line-height:1.6}
-.nav{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}.nav a,.nav button{text-align:center}@media(max-width:640px){.nav{display:grid;grid-template-columns:repeat(2,1fr)}}.nav a,.nav button{border:2px solid #8f1d22;background:#fff;color:#8f1d22;border-radius:99px;padding:10px 15px;font:inherit;font-weight:900;text-decoration:none;cursor:pointer}
+.nav{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}.nav a,.nav button{text-align:center}@media(max-width:640px){.nav{display:grid;grid-template-columns:repeat(3,1fr)}.nav a,.nav button{padding:13px 4px;font-size:16px}}.nav a,.nav button{border:2px solid #8f1d22;background:#fff;color:#8f1d22;border-radius:99px;padding:10px 15px;font:inherit;font-weight:900;text-decoration:none;cursor:pointer}
 .card,.warnbox,.okbox,.err,td,th,p,summary{overflow-wrap:anywhere}
 button:disabled,input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 fieldset:disabled{opacity:.75}
@@ -325,7 +325,7 @@ function layout(title, body, { wide = false, head = "" } = {}) {
 <main class="${wide ? "wide" : "wrap"}">${body}</main></body></html>`;
 }
 function customerNav() {
-  return `<nav class="nav"><a href="/?page=tours">\u6700\u65B0\u884C\u7A0B</a><a href="/?page=register">\u610F\u9858\u767B\u8A18</a><a href="/?page=pickup">\u6A5F\u5834\u63A5\u9001\u8CC7\u8A0A</a><a href="/?page=contact">\u806F\u7D61\u9818\u968A</a></nav>`;
+  return `<nav class="nav"><a href="/?page=tours">\u6700\u65B0\u884C\u7A0B</a><a href="/?page=register">\u610F\u9858\u767B\u8A18</a><a href="/?page=contact">\u806F\u7D61\u9818\u968A</a></nav>`;
 }
 function liffScript(env) {
   const liffId = env.LIFF_ID || "";
@@ -470,7 +470,7 @@ function registerPage(env, tours, fields, preselect) {
   <label style="font-weight:700"><input type="radio" name="pickup_needed" value="none" style="width:24px;height:24px"> \u4E0D\u9700\u8981\uFF0C\u81EA\u884C\u524D\u5F80</label>
   <div id="pickupAddressBox" style="display:none"><label>\u63A5\u9001\u5730\u5740\uFF08\u9078\u586B\uFF09</label>
   <input name="pickup_address" maxlength="300" placeholder="\u8ACB\u586B\u5B8C\u6574\u5730\u5740\uFF0C\u65B9\u4FBF\u53F8\u6A5F\u627E">
-  <p class="muted">\u53EF\u4EE5\u5148\u586B\u5730\u5740\uFF0C\u6216\u4E4B\u5F8C\u5230\u300C\u6A5F\u5834\u63A5\u9001\u8CC7\u8A0A\u300D\u9801\u88DC\u586B\uFF1B\u9818\u968A\u6392\u597D\u8ECA\u6703\u79C1\u8A0A\u7B2C\u5E7E\u8ECA\u3001\u6642\u9593\u8207\u53F8\u6A5F\u96FB\u8A71\u3002</p></div></div>
+  <p class="muted">\u53EF\u4EE5\u5148\u586B\u5730\u5740\uFF0C\u6216\u4E4B\u5F8C\u5F9E<a href="/?page=pickup">\u6A5F\u5834\u63A5\u9001\u9801</a>\u88DC\u586B\uFF1B\u9818\u968A\u6392\u597D\u8ECA\u6703\u79C1\u8A0A\u7B2C\u5E7E\u8ECA\u3001\u6642\u9593\u8207\u53F8\u6A5F\u96FB\u8A71\u3002</p></div></div>
 
   <p class="muted">\u8CC7\u6599\u53EA\u4F9B\u9818\u968A\u806F\u7D61\u8207\u51FA\u5718\u5B89\u6392\uFF0C\u4E0D\u516C\u958B\u7D66\u5176\u4ED6\u5BA2\u4EBA\u3002\u7CFB\u7D71\u6703\u81EA\u52D5\u7D81\u5B9A\u4F60\u7684 LINE\uFF0C\u4E4B\u5F8C\u5718\u8CBB\u53EA\u79C1\u8A0A\u7D66\u4F60\u3002\u9001\u51FA\u5373\u8868\u793A\u4F60\u5DF2\u95B1\u8B80<a href="/?page=privacy">\u96B1\u79C1\u6B0A\u8AAA\u660E</a>\u8207<a href="/?page=terms">\u4F7F\u7528\u689D\u6B3E</a>\u3002</p>
   <div id="msg"></div><button class="btn" type="submit" id="regSubmit">\u9001\u51FA\u610F\u9858\u767B\u8A18</button></fieldset></form></div>
