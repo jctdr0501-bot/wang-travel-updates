@@ -1,9 +1,9 @@
 {
-  "version": "0.7.5",
-  "released_at": "2026-12-26T12:13:37.045Z",
-  "changelog": "分房表單人房黃底藍字粗體",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.5.js",
-  "bundle_sha256": "61090d9abe4eebdf914f78be88491c32758638b979b1d9c27c2d87dc916c3d9d",
+  "version": "0.7.6",
+  "released_at": "2026-12-26T12:26:51.021Z",
+  "changelog": "機場接送排車頁加匯出配車表 Excel 按鈕，選哪團匯出哪團",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.6.js",
+  "bundle_sha256": "196409704cd986efdf4f7d8792142a3aa2553c1983ff81eaf3f8e0862859862d",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "3BBDYQHF88o41PjkdwNmVPdL9rv+JrCa/1g9o/XJFRIaDCpUXo8HEF3f/VPS/ptmcqUoeomkAa76GcCRvGMqCQ=="
+  "signature": "jofETcmsGTa8F+Brjs0x8lTq13EivhhxdnVb1XDj57/7Kk5V1T4+zw1T61QSCtqu3Y/rYad+agc2/t7aFzEUAQ=="
 }
