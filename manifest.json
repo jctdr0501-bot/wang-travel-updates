@@ -1,9 +1,9 @@
 {
-  "version": "0.6.2",
-  "released_at": "2026-12-26T07:40:39.898Z",
-  "changelog": "v0.6.2：送機接機同一台車同一位司機同步、接機無時間無順序、登記名單篩選凍結（含 v0.6.1 系統分頁與航線航廈選單）",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.2.js",
-  "bundle_sha256": "8ef1aba6e6c4d74b28ff04572a8f131ace9dafbd4eb135a7389bded81c92564c",
+  "version": "0.6.4",
+  "released_at": "2026-12-26T07:50:27.865Z",
+  "changelog": "車型改選填：標籤車型（選填），不填也能建立車輛，通知與配車表不顯示空白車型；必填欄位加星號。",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.4.js",
+  "bundle_sha256": "95f3c8ef445b438b5f3aa68bb20c2487750f34ef9e84cb1c4ae4571c325fe648",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "XINUr0N1o2wEaWGTqwIBtqMYfuR/pSgfJux2xSuq7aFPi5D8GGw4MNmC78nVD6gVMTVYYeJvGtUdeQ2Ya2xaAw=="
+  "signature": "kQHgYE/I+2qoQGBqlWryuwZiFKow+Ce2hsepfShbg9aNiPn+n7bbOPxCeTWvWzH50I53IU/cDQSCz1dbrgW3CA=="
 }
