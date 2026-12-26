@@ -1,9 +1,9 @@
 {
-  "version": "0.3.7",
-  "released_at": "2026-12-25T21:43:57.942Z",
-  "changelog": "全面檢查修正：修 D1 線上更新 migration 格式（舊版更新器相容）、團別/司機/車輛編輯跳出視窗不跳頂、登記多團不寫一半、草稿綁客人身分、確認摘要與接送頁防 XSS、發送先預覽防重複扣額度、價格警告可確認、排車重存不重複通知、車輛可編輯、名單顯示飲食備註自訂欄位、推播事件設定正確載入、Webhook 防重複通知、CSV 防公式注入、日期與座位驗證",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.7.js",
-  "bundle_sha256": "2df0f67866876d46926171c5f0046298623e64edebc532ce70ba4e49d8b810a9",
+  "version": "0.3.8",
+  "released_at": "2026-12-26T02:36:54.994Z",
+  "changelog": "全面檢查修復＋配車已收到確認：沒日期/過去日期不能開團、證件判斷強制重算、發送與接送通知防重複扣額度、封存團接送擋下、封鎖判斷修正、超額確認、爸爸操作防連點與誤按確認",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.8.js",
+  "bundle_sha256": "f35629a96979f1fcfc0a944157797439fbe79c1766c55285b6bf84c6c97301ec",
   "migrations": [
     {
       "id": "0001_init",
@@ -59,7 +59,24 @@
       "statements": [
         "ALTER TABLE tours ADD COLUMN itinerary_url TEXT"
       ]
+    },
+    {
+      "id": "0006_idempotency_device",
+      "sql": "ALTER TABLE campaigns ADD COLUMN idempotency_key TEXT\nCREATE UNIQUE INDEX IF NOT EXISTS idx_campaigns_idempotency_key ON campaigns(idempotency_key)\nALTER TABLE push_subscriptions ADD COLUMN device_id TEXT\nCREATE INDEX IF NOT EXISTS idx_push_subscriptions_admin_device ON push_subscriptions(admin_id, device_id)",
+      "statements": [
+        "ALTER TABLE campaigns ADD COLUMN idempotency_key TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_campaigns_idempotency_key ON campaigns(idempotency_key)",
+        "ALTER TABLE push_subscriptions ADD COLUMN device_id TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_push_subscriptions_admin_device ON push_subscriptions(admin_id, device_id)"
+      ]
+    },
+    {
+      "id": "0007_pickup_ack",
+      "sql": "ALTER TABLE pickup_requests ADD COLUMN acknowledged_at TEXT",
+      "statements": [
+        "ALTER TABLE pickup_requests ADD COLUMN acknowledged_at TEXT"
+      ]
     }
   ],
-  "signature": "6bMc8LWalhjd+TxhtlW5MDBC5Mxp0NTEV6vvxmsh2wQwiNmaHk2m8w1Uw6/PkmxJijkJcvt8feXgBFWSASo3Bw=="
+  "signature": "7tGyGCwnyubHZiMcbmuf3BJZMoSt80hg+CpXou3e3uDKt5kpeamS9vPoljiFsLlBTEXM/Z307Xp57n97i44jCA=="
 }
