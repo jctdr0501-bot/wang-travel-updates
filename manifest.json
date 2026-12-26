@@ -1,9 +1,9 @@
 {
-  "version": "0.4.0",
-  "released_at": "2026-12-26T03:39:05.862Z",
-  "changelog": "接送配車表 Excel 匯出：依車分組、客人資訊與通知文字、配車表固定來回匯出",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.0.js",
-  "bundle_sha256": "e5ee89aff24ad77293e23b05650dee72a2cbcb644bf6cd2d313803cab3342809",
+  "version": "0.4.1",
+  "released_at": "2026-12-26T03:44:25.781Z",
+  "changelog": "Google 接送表單串接：自動進接送、待確認指定；接送區手動新增客人",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.1.js",
+  "bundle_sha256": "2863b5759ff39d6e48d04858661cb2b86c8e9f94f6a25d6e35b4b0c64d700628",
   "migrations": [
     {
       "id": "0001_init",
@@ -100,7 +100,15 @@
       "statements": [
         "ALTER TABLE registrations ADD COLUMN pickup_needed INTEGER"
       ]
+    },
+    {
+      "id": "0011_google_pickup_imports",
+      "sql": "CREATE TABLE IF NOT EXISTS google_pickup_imports ( id INTEGER PRIMARY KEY AUTOINCREMENT, response_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', tour_hint TEXT NOT NULL DEFAULT '', depart_hint TEXT NOT NULL DEFAULT '', need_pickup INTEGER NOT NULL DEFAULT 1, address TEXT NOT NULL DEFAULT '', people INTEGER NOT NULL DEFAULT 1, luggage INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('matched','pending','ignored')), registration_id INTEGER REFERENCES registrations(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL )\nCREATE INDEX IF NOT EXISTS idx_google_pickup_imports_status ON google_pickup_imports(status, id DESC)",
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS google_pickup_imports (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  response_id TEXT NOT NULL UNIQUE,\n  name TEXT NOT NULL DEFAULT '',\n  phone TEXT NOT NULL DEFAULT '',\n  tour_hint TEXT NOT NULL DEFAULT '',\n  depart_hint TEXT NOT NULL DEFAULT '',\n  need_pickup INTEGER NOT NULL DEFAULT 1,\n  address TEXT NOT NULL DEFAULT '',\n  people INTEGER NOT NULL DEFAULT 1,\n  luggage INTEGER NOT NULL DEFAULT 0,\n  note TEXT NOT NULL DEFAULT '',\n  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('matched','pending','ignored')),\n  registration_id INTEGER REFERENCES registrations(id),\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n)",
+        "CREATE INDEX IF NOT EXISTS idx_google_pickup_imports_status ON google_pickup_imports(status, id DESC)"
+      ]
     }
   ],
-  "signature": "gblLjfYGHlRNdPN4WqhUI+5xKtAjX4ll5QnhV0I9UUo27Ds2V78d8ofP4f/hgp6ZjExW+ahzwvlFmmjFxCE4CA=="
+  "signature": "PirxvwAf/iwRJM/iy+RXWk85TxlrrRcwdwJVgqTMe/DIwcN1M5i+6X6s/FLg/MMzFyDEACMnSNb8TbG5VEVWBg=="
 }
