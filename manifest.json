@@ -1,9 +1,9 @@
 {
   "version": "0.4.0",
-  "released_at": "2026-12-26T03:30:58.728Z",
-  "changelog": "接送配車表 Excel 匯出：依車分組、客人資訊與通知文字",
+  "released_at": "2026-12-26T03:39:05.862Z",
+  "changelog": "接送配車表 Excel 匯出：依車分組、客人資訊與通知文字、配車表固定來回匯出",
   "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.0.js",
-  "bundle_sha256": "d556d78e0aa3f42eea4e8a9efca4c08f1ef009222fe8c99ba8b6dbe0f23ff141",
+  "bundle_sha256": "e5ee89aff24ad77293e23b05650dee72a2cbcb644bf6cd2d313803cab3342809",
   "migrations": [
     {
       "id": "0001_init",
@@ -102,5 +102,5 @@
       ]
     }
   ],
-  "signature": "g1Kka/F7lxnOxdTymk237uAAi/LXle5C4IBurnHiKI4Zt9nzUlJi8V5uZMx5Zl8t6pwamS+u6BS9TpPO+YAhCg=="
+  "signature": "gblLjfYGHlRNdPN4WqhUI+5xKtAjX4ll5QnhV0I9UUo27Ds2V78d8ofP4f/hgp6ZjExW+ahzwvlFmmjFxCE4CA=="
 }

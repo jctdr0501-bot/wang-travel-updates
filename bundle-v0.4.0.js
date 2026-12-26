@@ -1347,9 +1347,8 @@ function adminPage(session, opts = {}) {
     panel.innerHTML='<div class="card"><h2>\u6A5F\u5834\u63A5\u9001\u6392\u8ECA</h2><div class="row"><div><label>\u5718\u5225</label><select id="pTour">'+tourOptions()+'</select></div>'
     +'<div><label>\u6BB5\u5225</label><select id="pLeg"><option value="out">\u51FA\u767C\u63A5\u9001</option><option value="back">\u56DE\u7A0B\u63A5\u9001</option></select></div></div>'
     +'<p class="muted">\u6BCF\u4E00\u5718\u51FA\u767C\u8207\u56DE\u7A0B\u7D81\u5B9A\u540C\u4E00\u500B\u5730\u5740\u3001\u4E0D\u80FD\u55AE\u8D9F\uFF1B\u8ECA\u8F1B\u8207\u6642\u9593\u4ECD\u7531\u7238\u7238\u9010\u6BB5\u6392\u3002\u4E0D\u540C\u5718\u4E0D\u5171\u7528\u3002</p>'
-    +'<div class="row"><div><label>\u532F\u51FA\u914D\u8ECA\u8868\u6BB5\u5225</label><select id="pickupExportLeg"><option value="both">\u4F86\u56DE\u5169\u6BB5</option><option value="out">\u51FA\u767C\u63A5\u9001</option><option value="back">\u56DE\u7A0B\u63A5\u9001</option></select></div>'
-    +'<div><label>\u914D\u8ECA\u5B8C\u6210\u5F8C\u532F\u51FA\uFF0C\u81EA\u5DF1\u55AE\u7368\u767C\u7D66\u5BA2\u4EBA</label><button class="btn gold" type="button" id="pickupExportBtn" style="width:100%">\u532F\u51FA\u914D\u8ECA\u8868 Excel</button></div></div>'
-    +'<p class="muted">\u540C\u4E00\u5F35\u8868\u4F9D\u8ECA\u5206\u7D44\uFF1A\u7B2C 1 \u8ECA\u5BA2\u4EBA\u8CC7\u8A0A\u3001\u7A7A\u4E00\u5217\u3001\u7B2C 2 \u8ECA\u5BA2\u4EBA\u8CC7\u8A0A\uFF0C\u5F8C\u9762\u63A5\u5C1A\u672A\u6392\u8ECA\u8207\u5730\u5740\u5F85\u88DC\uFF1B\u53E6\u6709\u4E00\u5F35\u300C\u5BA2\u4EBA\u901A\u77E5\u6587\u5B57\u300D\u8868\uFF0C\u4E00\u4F4D\u5BA2\u4EBA\u4E00\u5217\uFF0C\u8907\u88FD\u901A\u77E5\u6587\u5B57\u5C31\u80FD\u8CBC LINE \u55AE\u7368\u767C\u3002</p></div>'
+    +'<div class="row"><div><label>\u914D\u8ECA\u5B8C\u6210\u5F8C\u532F\u51FA\uFF08\u4F86\u56DE\u5169\u6BB5\u4E00\u8D77\uFF0C\u81EA\u5DF1\u55AE\u7368\u767C\u7D66\u5BA2\u4EBA\uFF09</label><button class="btn gold" type="button" id="pickupExportBtn" style="width:100%">\u532F\u51FA\u914D\u8ECA\u8868 Excel\uFF08\u4F86\u56DE\uFF09</button></div></div>'
+    +'<p class="muted">\u914D\u8ECA\u5C31\u662F\u4F86\u56DE\u3001\u6C92\u6709\u55AE\u8D9F\uFF0C\u532F\u51FA\u56FA\u5B9A\u542B\u51FA\u767C\uFF0B\u56DE\u7A0B\u5169\u5F35\u914D\u8ECA\u8868\u3002\u540C\u4E00\u5F35\u8868\u4F9D\u8ECA\u5206\u7D44\uFF1A\u7B2C 1 \u8ECA\u5BA2\u4EBA\u8CC7\u8A0A\u3001\u7A7A\u4E00\u5217\u3001\u7B2C 2 \u8ECA\u5BA2\u4EBA\u8CC7\u8A0A\uFF0C\u5F8C\u9762\u63A5\u5C1A\u672A\u6392\u8ECA\u8207\u5730\u5740\u5F85\u88DC\uFF1B\u53E6\u6709\u4E00\u5F35\u300C\u5BA2\u4EBA\u901A\u77E5\u6587\u5B57\u300D\u8868\uFF0C\u4E00\u4F4D\u5BA2\u4EBA\u4E00\u5217\uFF0C\u8907\u88FD\u901A\u77E5\u6587\u5B57\u5C31\u80FD\u8CBC LINE \u55AE\u7368\u767C\u3002</p></div>'
     +'<div class="card" id="vehicleFormCard"><h3 id="vehicleFormTitle">\u5EFA\u7ACB\u8ECA\u8F1B\uFF08\u53EA\u7528\u65BC\u9019\u4E00\u5718\u9019\u4E00\u6BB5\uFF09</h3><p class="muted">\u9019\u88E1\u5EFA\u7ACB\u7684\u8ECA\u53EA\u5C6C\u65BC\u76EE\u524D\u9078\u7684\u5718\u5225\u548C\u6BB5\u5225\uFF0C\u4E0D\u662F\u5E38\u7528\u8CC7\u6599\u3002\u5E38\u7528\u53F8\u6A5F\u5728\u300C\u5E38\u7528\u53F8\u6A5F\u300D\u9801\u7DAD\u8B77\uFF0C\u5957\u7528\u7BC4\u672C\u53EA\u662F\u628A\u53F8\u6A5F\u59D3\u540D\u3001\u96FB\u8A71\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u5E36\u9032\u4F86\u3002</p><label>\u5957\u7528\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C</label><select id="tplSel"><option value="">\u4E0D\u5957\u7528\uFF0C\u81EA\u5DF1\u586B</option>'
     +D.driverTemplates.filter(t=>t.active).map(t=>'<option value="'+t.id+'">'+e(t.name)+'\u30FB'+e(t.vehicle_type)+'\u30FB'+e(t.plate)+'</option>').join('')+'</select>'
     +'<div class="row"><div><label>\u7B2C\u5E7E\u8ECA\uFF08\u6BCF\u5718\u6BCF\u6BB5\u91CD\u65B0\u7DE8\u865F\uFF0C\u4E0D\u5B58\u5165\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C\uFF09</label><input id="vNo" maxlength="40" placeholder="\u7B2C 1 \u8ECA"></div><div><label>\u8ECA\u578B\uFF08\u81EA\u7531\u8F38\u5165\uFF09</label><input id="vType" maxlength="80" placeholder="\u4E5D\u4EBA\u5EA7"></div></div>'
@@ -1421,8 +1420,7 @@ function adminPage(session, opts = {}) {
     draw();vehicleBaseline=vehicleSnapshot();
     pickupExportBtn.onclick=()=>{
       if(!pTour.value){showMsg('\u8ACB\u5148\u9078\u64C7\u5718\u5225\u518D\u532F\u51FA\u914D\u8ECA\u8868',false);return;}
-      location.href='/api/admin/export/pickup-xlsx?tour_id='+encodeURIComponent(pTour.value)
-        +'&leg='+encodeURIComponent(pickupExportLeg.value);
+      location.href='/api/admin/export/pickup-xlsx?tour_id='+encodeURIComponent(pTour.value);
     };
     tplSel.onchange=()=>{const t=D.driverTemplates.find(x=>String(x.id)===tplSel.value);if(!t)return;vType.value=t.vehicle_type;vPlate.value=t.plate;vSeats.value=t.seats||'';vDriver.value=t.name;vPhone.value=t.phone;};
     saveVehicle.onclick=async()=>{const done=busy(saveVehicle,editingVehicleId?'\u5132\u5B58\u4E2D\u2026':'\u5EFA\u7ACB\u4E2D\u2026');if(!done)return;
@@ -4406,12 +4404,10 @@ ${text}` : text;
       }
       if (method === "GET" && path === "/api/admin/export/pickup-xlsx") {
         const tourId = toInt(url.searchParams.get("tour_id"));
-        const legParam = url.searchParams.get("leg") || "both";
         if (!tourId) throw bad("\u8ACB\u5148\u9078\u64C7\u5718\u5225");
-        if (!["out", "back", "both"].includes(legParam)) throw bad("\u6BB5\u5225\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u9078\u64C7\u51FA\u767C\u3001\u56DE\u7A0B\u6216\u4F86\u56DE\u5169\u6BB5");
         const tour = await db.one("SELECT * FROM tours WHERE id=?", tourId);
         if (!tour) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
-        const legs = legParam === "both" ? ["out", "back"] : [legParam];
+        const legs = ["out", "back"];
         const regs = await db.all(`SELECT r.* FROM registrations r WHERE r.tour_id=? ORDER BY r.id`, tourId);
         const vehicles = await db.all("SELECT * FROM vehicles WHERE tour_id=? ORDER BY leg,id", tourId);
         const pickups = await db.all(`SELECT p.*,v.vehicle_no,v.vehicle_type,v.plate,v.driver_name,v.driver_phone,v.seats
@@ -4470,7 +4466,7 @@ ${text}` : text;
             entriesByLeg[leg]
           );
           sheets.push({
-            name: legs.length > 1 ? `\u63A5\u9001\u914D\u8ECA\u8868\uFF08${leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B"}\uFF09` : "\u63A5\u9001\u914D\u8ECA\u8868",
+            name: `\u63A5\u9001\u914D\u8ECA\u8868\uFF08${leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B"}\uFF09`,
             rows,
             boldRows,
             autoFilter: false,
@@ -4528,11 +4524,10 @@ ${text}` : text;
           "export_pickup_xlsx",
           "tour",
           tourId,
-          { tourId, leg: legParam, vehicles: vehicles.filter((v) => legs.includes(v.leg)).length, guests: guestCount }
+          { tourId, leg: "both", vehicles: vehicles.length, guests: guestCount }
         );
         const datePart = taipeiToday().replaceAll("-", "");
-        const legFileLabel = legParam === "both" ? "\u4F86\u56DE\u63A5\u9001" : legParam === "out" ? "\u51FA\u767C\u63A5\u9001" : "\u56DE\u7A0B\u63A5\u9001";
-        const fileName = `\u65FA\u65C5\u904A-${tour.title.replace(/[\\/:*?"<>|]/g, "")}-${legFileLabel}\u914D\u8ECA\u8868-${datePart}.xlsx`;
+        const fileName = `\u65FA\u65C5\u904A-${tour.title.replace(/[\\/:*?"<>|]/g, "")}-\u4F86\u56DE\u63A5\u9001\u914D\u8ECA\u8868-${datePart}.xlsx`;
         return securityHeaders(new Response(bytes, { headers: {
           "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           "content-disposition": `attachment; filename="wang-travel-pickup-${datePart}.xlsx"; filename*=UTF-8''${encodeURIComponent(fileName)}`
