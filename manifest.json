@@ -1,9 +1,9 @@
 {
-  "version": "0.7.12",
-  "released_at": "2026-12-26T13:14:56.761Z",
-  "changelog": "新版通知更可靠：開後台、重新整理、切回前景都自動檢查，失敗下次重試；手機旅遊團按鈕文字不裁切。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.12.js",
-  "bundle_sha256": "8b9facd56105dd44a382777d8073b0ad43afb6cf05a52782694c1d207de5426a",
+  "version": "0.7.13",
+  "released_at": "2026-12-26T13:18:09.419Z",
+  "changelog": "旅遊團刪除按鈕與確認彈窗；更新成功自動刷新",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.13.js",
+  "bundle_sha256": "a780088aa8070a223ac949b0e68ef7cdbc7e4220208592224df6e30d9712d4b1",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "pw2nMQixtecXpucMAn6gUnd8xTXJyUGkc8Viqg10TIlTkMr5tNhsrrfxgBBvDU+KcobEtE+u3eCEeMCBh0KQBA=="
+  "signature": "W2PQLSSsfL+K7/dlyiorCdZWg/RFzG1eqOYkzUtNNyhcdSgimmARELVHFhi/pLZEfta8mFkyL7ghaJcWIF5kDQ=="
 }
