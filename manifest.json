@@ -1,9 +1,9 @@
 {
-  "version": "0.3.8",
-  "released_at": "2026-12-26T02:36:54.994Z",
-  "changelog": "全面檢查修復＋配車已收到確認：沒日期/過去日期不能開團、證件判斷強制重算、發送與接送通知防重複扣額度、封存團接送擋下、封鎖判斷修正、超額確認、爸爸操作防連點與誤按確認",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.8.js",
-  "bundle_sha256": "f35629a96979f1fcfc0a944157797439fbe79c1766c55285b6bf84c6c97301ec",
+  "version": "0.3.9",
+  "released_at": "2026-12-26T03:24:14.443Z",
+  "changelog": "同行者完整資料、後台可編輯與手動登記、證件號碼、住宿分房需求、意願登記機場接送需求、Excel 勾選團別匯出",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.3.9.js",
+  "bundle_sha256": "634765d7ce7f655195df5ef5929ec255839c2f4de19a261467780058802b8a6a",
   "migrations": [
     {
       "id": "0001_init",
@@ -76,7 +76,31 @@
       "statements": [
         "ALTER TABLE pickup_requests ADD COLUMN acknowledged_at TEXT"
       ]
+    },
+    {
+      "id": "0008_companions_doc_numbers",
+      "sql": "ALTER TABLE registrations ADD COLUMN companions_json TEXT\nALTER TABLE registrations ADD COLUMN passport_number TEXT\nALTER TABLE registrations ADD COLUMN taiwan_permit_number TEXT",
+      "statements": [
+        "ALTER TABLE registrations ADD COLUMN companions_json TEXT",
+        "ALTER TABLE registrations ADD COLUMN passport_number TEXT",
+        "ALTER TABLE registrations ADD COLUMN taiwan_permit_number TEXT"
+      ]
+    },
+    {
+      "id": "0009_room",
+      "sql": "ALTER TABLE registrations ADD COLUMN room_type TEXT NOT NULL DEFAULT 'unspecified'\nALTER TABLE registrations ADD COLUMN roommate_name TEXT",
+      "statements": [
+        "ALTER TABLE registrations ADD COLUMN room_type TEXT NOT NULL DEFAULT 'unspecified'",
+        "ALTER TABLE registrations ADD COLUMN roommate_name TEXT"
+      ]
+    },
+    {
+      "id": "0010_pickup_needed",
+      "sql": "ALTER TABLE registrations ADD COLUMN pickup_needed INTEGER",
+      "statements": [
+        "ALTER TABLE registrations ADD COLUMN pickup_needed INTEGER"
+      ]
     }
   ],
-  "signature": "7tGyGCwnyubHZiMcbmuf3BJZMoSt80hg+CpXou3e3uDKt5kpeamS9vPoljiFsLlBTEXM/Z307Xp57n97i44jCA=="
+  "signature": "jK6T6c40Ar7hlXuceAXAChInsOHcNaX0ZkL9jNjJJChnQp3SzfeFuJvD8p0YAu29HoIw/PuUqsbzXyY4hhwGBQ=="
 }

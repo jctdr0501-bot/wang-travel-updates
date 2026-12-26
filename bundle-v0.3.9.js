@@ -1,0 +1,4648 @@
+// src/db.js
+function d1Adapter(d1) {
+  if (!d1) throw new Error("D1 binding DB is not configured");
+  return {
+    async all(sql, ...params) {
+      const r = await d1.prepare(sql).bind(...params).all();
+      return r.results || [];
+    },
+    async one(sql, ...params) {
+      return await d1.prepare(sql).bind(...params).first();
+    },
+    async run(sql, ...params) {
+      const r = await d1.prepare(sql).bind(...params).run();
+      return { changes: r.meta?.changes ?? 0, lastRowId: r.meta?.last_row_id ?? null };
+    },
+    // Atomic multi-statement write. statements: [{sql, params}].
+    // D1 batch() runs them as one transaction: all succeed or none do.
+    async batch(statements) {
+      if (!statements.length) return [];
+      const prepared = statements.map((s) => d1.prepare(s.sql).bind(...s.params || []));
+      const results = await d1.batch(prepared);
+      return results.map((r) => ({ changes: r.meta?.changes ?? 0, lastRowId: r.meta?.last_row_id ?? null }));
+    },
+    async exec(sql) {
+      return d1.exec(sql);
+    }
+  };
+}
+async function audit(db, actorType, actorId, action, entity, entityId = null, detail = {}) {
+  await db.run(
+    "INSERT INTO audit_logs(actor_type,actor_id,action,entity,entity_id,detail_json,created_at) VALUES(?,?,?,?,?,?,?)",
+    actorType,
+    actorId,
+    action,
+    entity,
+    entityId,
+    JSON.stringify(detail),
+    (/* @__PURE__ */ new Date()).toISOString()
+  );
+}
+async function auditSafe(db, actorType, actorId, action, entity, entityId = null, detail = {}) {
+  try {
+    await audit(db, actorType, actorId, action, entity, entityId, detail);
+  } catch (err) {
+    console.error("audit write failed (ignored):", err?.message || err);
+  }
+}
+
+// src/util.js
+var nowIso = () => (/* @__PURE__ */ new Date()).toISOString();
+var esc = (v = "") => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+var json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", ...headers } });
+var html = (body, status = 200, headers = {}) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", ...headers } });
+var redirect = (location, headers = {}) => new Response(null, { status: 303, headers: { location, ...headers } });
+var HttpError = class extends Error {
+  constructor(status, message, code = "error") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+};
+var bad = (msg = "\u8CC7\u6599\u4E0D\u6B63\u78BA") => new HttpError(400, msg, "bad_request");
+var unauthorized = (msg = "\u8ACB\u5148\u767B\u5165") => new HttpError(401, msg, "unauthorized");
+var forbidden = (msg = "\u6C92\u6709\u6B0A\u9650") => new HttpError(403, msg, "forbidden");
+var notFound = (msg = "\u627E\u4E0D\u5230\u8CC7\u6599") => new HttpError(404, msg, "not_found");
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.get("cookie") || "";
+  for (const part of raw.split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) {
+      try {
+        out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+      } catch {
+        out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+      }
+    }
+  }
+  return out;
+}
+function cookie(name, value, maxAge = 60 * 60 * 24 * 7) {
+  return `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+var clearCookie = (name) => `${name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+function randomToken(bytes = 32) {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
+  return btoa(String.fromCharCode(...a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function timingSafeEqual(a, b) {
+  a = String(a);
+  b = String(b);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+var cleanText = (v, max = 500) => String(v ?? "").trim().slice(0, max);
+var toInt = (v, fallback = null) => {
+  const n = Number.parseInt(v, 10);
+  return Number.isFinite(n) ? n : fallback;
+};
+var parseJson = (v, fallback = null) => {
+  try {
+    return typeof v === "string" ? JSON.parse(v) : v ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
+function normalizePhone(v) {
+  return String(v || "").replace(/[\s-]/g, "");
+}
+function validTaiwanMobile(v) {
+  return /^09\d{8}$/.test(normalizePhone(v));
+}
+function csvEscape(v) {
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+}
+function toCsv(rows) {
+  return "\uFEFF" + rows.map((r) => r.map(csvEscape).join(",")).join("\r\n");
+}
+var rateBuckets = /* @__PURE__ */ new Map();
+function rateLimit(key, limit = 30, windowMs = 6e4) {
+  const now = Date.now();
+  const arr = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  arr.push(now);
+  rateBuckets.set(key, arr);
+  if (arr.length > limit) throw new HttpError(429, "\u64CD\u4F5C\u592A\u983B\u7E41\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u8A66", "rate_limited");
+}
+function clientIp(req) {
+  return req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+}
+
+// src/auth.js
+var enc = new TextEncoder();
+function b64(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)));
+}
+function unb64(s) {
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+async function verifyPassword(password, stored) {
+  try {
+    const [scheme, iter, saltB64, hashB64] = String(stored).split("$");
+    if (scheme !== "pbkdf2-sha256" || !(Number(iter) >= 1 && Number(iter) <= 1e5)) return false;
+    const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: unb64(saltB64), iterations: Number(iter), hash: "SHA-256" }, key, 256);
+    return timingSafeEqual(b64(bits), hashB64);
+  } catch {
+    return false;
+  }
+}
+async function createAdminSession(db, userId) {
+  const token = randomToken();
+  const csrf = randomToken(24);
+  const expires = new Date(Date.now() + 7 * 864e5).toISOString();
+  await db.run(
+    "INSERT INTO admin_sessions(token_hash,user_id,csrf_token,expires_at,created_at) VALUES(?,?,?,?,?)",
+    await sha256Hex(token),
+    userId,
+    csrf,
+    expires,
+    nowIso()
+  );
+  return { token, csrf, expires };
+}
+async function getAdminSession(db, token) {
+  if (!token) return null;
+  const row = await db.one(`SELECT s.csrf_token,s.expires_at,u.id,u.email,u.display_name,u.role,u.active
+    FROM admin_sessions s JOIN admin_users u ON u.id=s.user_id WHERE s.token_hash=?`, await sha256Hex(token));
+  if (!row || !row.active || row.expires_at <= nowIso()) return null;
+  return row;
+}
+async function createCustomerSession(db, customerId) {
+  const token = randomToken();
+  const csrf = randomToken(24);
+  const expires = new Date(Date.now() + 30 * 864e5).toISOString();
+  await db.run(
+    "INSERT INTO customer_sessions(token_hash,customer_id,csrf_token,expires_at,created_at) VALUES(?,?,?,?,?)",
+    await sha256Hex(token),
+    customerId,
+    csrf,
+    expires,
+    nowIso()
+  );
+  return { token, csrf, expires };
+}
+async function getCustomerSession(db, token) {
+  if (!token) return null;
+  const row = await db.one(`SELECT s.csrf_token,s.expires_at,c.id,c.line_user_id,c.display_name,c.picture_url,c.follow_status
+    FROM customer_sessions s JOIN customers c ON c.id=s.customer_id WHERE s.token_hash=?`, await sha256Hex(token));
+  if (!row || row.expires_at <= nowIso()) return null;
+  return row;
+}
+function requireAdmin(session) {
+  if (!session) throw unauthorized("\u5F8C\u53F0\u8ACB\u5148\u767B\u5165");
+  return session;
+}
+function requireOwner(session) {
+  requireAdmin(session);
+  if (session.role !== "owner") throw forbidden("\u6B64\u529F\u80FD\u53EA\u9650\u4F7F\u7528\u8005\uFF08owner\uFF09");
+}
+function requireCustomer(session) {
+  if (!session) throw unauthorized("\u8ACB\u5148\u5F9E LINE \u958B\u555F\u4E26\u5B8C\u6210\u8EAB\u5206\u9A57\u8B49");
+  return session;
+}
+function checkCsrf(req, session, body = {}) {
+  const supplied = req.headers.get("x-csrf-token") || body._csrf || "";
+  if (!session || !timingSafeEqual(supplied, session.csrf_token)) throw forbidden("CSRF \u9A57\u8B49\u5931\u6557\uFF0C\u8ACB\u91CD\u65B0\u6574\u7406\u9801\u9762");
+}
+
+// src/line.js
+async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = 1e4) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("LINE \u9023\u7DDA\u903E\u6642")), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function verifyLineIdToken(idToken, env) {
+  if (!env.LINE_LOGIN_CHANNEL_ID) throw new HttpError(503, "LINE Login channel \u5C1A\u672A\u8A2D\u5B9A", "line_not_configured");
+  if (!idToken) throw new HttpError(401, "\u7F3A\u5C11 LINE ID token", "missing_id_token");
+  const fetchImpl = env.LINE_FETCH || fetch;
+  const res = await fetchWithTimeout(fetchImpl, "https://api.line.me/oauth2/v2.1/verify", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ id_token: idToken, client_id: env.LINE_LOGIN_CHANNEL_ID })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.sub) throw new HttpError(401, "LINE \u8EAB\u5206\u9A57\u8B49\u5931\u6557", "invalid_id_token");
+  if (String(data.aud) !== String(env.LINE_LOGIN_CHANNEL_ID)) throw new HttpError(401, "LINE ID token audience \u4E0D\u7B26", "invalid_audience");
+  if (data.exp && data.exp * 1e3 <= Date.now()) throw new HttpError(401, "LINE ID token \u5DF2\u904E\u671F", "expired_id_token");
+  return { lineUserId: data.sub, displayName: data.name || null, pictureUrl: data.picture || null };
+}
+async function verifyWebhookSignature(rawBody, signature, channelSecret) {
+  if (!channelSecret) throw new HttpError(503, "LINE channel secret \u5C1A\u672A\u8A2D\u5B9A", "line_not_configured");
+  if (!signature) return false;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(channelSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody));
+  const expected = btoa(String.fromCharCode(...new Uint8Array(sig)));
+  return timingSafeEqual(expected, signature);
+}
+function isLineBlockedDetail(status, detail) {
+  if (status !== 403) return false;
+  let message = String(detail || "");
+  try {
+    message = JSON.parse(message).message || message;
+  } catch {
+  }
+  return /hasn'?t added|has not added|not (a )?friend|blocked|封鎖|未加好友|尚未加入|not.*follow/i.test(message);
+}
+async function pushLineMessage(env, to, text, retryKey = null) {
+  const messages = Array.isArray(text) ? text : [{ type: "text", text: String(text).slice(0, 5e3) }];
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN) {
+    throw new HttpError(503, "Messaging API token \u5C1A\u672A\u8A2D\u5B9A\uFF0C\u8A0A\u606F\u672A\u9001\u51FA", "line_token_missing");
+  }
+  const fetchImpl = env.LINE_FETCH || fetch;
+  const headers = { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`, "content-type": "application/json" };
+  if (retryKey) headers["x-line-retry-key"] = retryKey;
+  const res = await fetchWithTimeout(fetchImpl, "https://api.line.me/v2/bot/message/push", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ to, messages })
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    const blocked = isLineBlockedDetail(res.status, detail);
+    const err = new HttpError(
+      blocked ? 403 : 502,
+      blocked ? "\u5BA2\u4EBA\u53EF\u80FD\u5DF2\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u6216\u7121\u6CD5\u63A8\u64AD" : `LINE \u63A8\u64AD\u5931\u6557\uFF08HTTP ${res.status}\uFF09`,
+      blocked ? "line_blocked" : "line_push_failed"
+    );
+    err.detail = detail.slice(0, 500);
+    throw err;
+  }
+  return true;
+}
+
+// src/html.js
+var CSS = `
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#fff8ec;color:#33151a}
+a{color:#8f1d22}.wrap{max-width:760px;margin:0 auto;padding:18px}.wide{max-width:1280px;margin:0 auto;padding:20px}
+.hero{background:linear-gradient(160deg,#a3242a,#6f1218);color:#fff3d6;border-bottom:5px solid #e8b85c;padding:28px 18px;text-align:center}
+.brand{font-family:"Noto Serif TC",serif;font-size:34px;font-weight:900;letter-spacing:3px}.subtitle{color:#ffe0aa;margin-top:6px;line-height:1.6}
+.card{background:#fff;border:2px solid #ecd9ae;border-radius:18px;padding:18px;margin:14px 0;box-shadow:0 2px 10px rgba(90,20,20,.06)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.btn{display:inline-block;border:0;border-radius:14px;background:#8f1d22;color:#fff3d6;font:inherit;font-size:18px;font-weight:900;padding:14px 18px;cursor:pointer;text-decoration:none;text-align:center}
+.btn.alt{background:#fff;color:#8f1d22;border:3px solid #8f1d22}.btn.gold{background:#e8b85c;color:#5b1518}.btn.green{background:#17663a;color:#fff}.btn.small{font-size:15px;padding:9px 12px;border-radius:10px}
+label{display:block;font-weight:900;font-size:17px;margin:16px 0 7px}input,select,textarea{width:100%;font:inherit;font-size:18px;padding:13px;border:2px solid #d8c9a8;border-radius:13px;background:#fff;color:#33151a}
+textarea{min-height:84px}.muted{color:#77665a;line-height:1.65}.badge{display:inline-block;background:#fff3d6;color:#8a5a12;border-radius:99px;padding:4px 10px;font-size:13px;font-weight:900}
+.badge.ok{background:#e7f4ec;color:#17663a}.badge.red{background:#fdecea;color:#a3242a}.big{font-size:28px;font-weight:900}.err{background:#fdecea;color:#8f1d22;border-radius:12px;padding:12px;font-weight:800}
+.okbox{background:#e7f4ec;color:#17663a;border-radius:12px;padding:12px;font-weight:800}.warnbox{background:#fff3d6;color:#7a4b08;border-radius:12px;padding:12px;font-weight:800;line-height:1.6}
+.nav{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}.nav a,.nav button{text-align:center}@media(max-width:640px){.nav{display:grid;grid-template-columns:repeat(2,1fr)}}.nav a,.nav button{border:2px solid #8f1d22;background:#fff;color:#8f1d22;border-radius:99px;padding:10px 15px;font:inherit;font-weight:900;text-decoration:none;cursor:pointer}
+.card,.warnbox,.okbox,.err,td,th,p,summary{overflow-wrap:anywhere}
+button:disabled,input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
+fieldset:disabled{opacity:.75}
+details>summary{cursor:pointer;font-weight:900;padding:6px 0}
+.nav{position:sticky;top:0;z-index:50;background:#fff8ec;padding:8px 0}
+.nav button.active{background:#8f1d22;color:#fff3d6}
+.reg-table th:nth-child(2),.reg-table td:nth-child(2){position:sticky;left:0;background:#fff;z-index:2;box-shadow:2px 0 0 #ecd9ae;min-width:130px}
+.reg-table th:nth-child(2){z-index:3}
+table{width:100%;border-collapse:collapse;background:#fff}.reg-table{min-width:1080px}.deposit-select{min-width:142px;white-space:nowrap;padding-right:36px}th,td{padding:11px 9px;border-bottom:1px solid #ecd9ae;text-align:left;vertical-align:top}th{color:#77665a;font-size:13px}
+.tablewrap{overflow-x:auto;border:2px solid #ecd9ae;border-radius:16px;background:#fff}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}.row>.btn{flex:0 0 auto}
+.assign{border:3px solid #e8b85c;background:#fff8e8;border-radius:18px;padding:18px;text-align:center}.plate{display:inline-block;background:#222;color:#fff;border-radius:9px;padding:7px 15px;font-size:23px;font-weight:900;letter-spacing:2px}
+@media(max-width:640px){.brand{font-size:29px}.wrap,.wide{padding:14px}.btn{width:100%;margin:5px 0}.btn.small{width:auto}table{font-size:15px}th,td{padding:10px 7px}}
+`;
+function layout(title, body, { wide = false, head = "" } = {}) {
+  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}\uFF5C\u65FA\u65C5\u904A</title><style>${CSS}</style>${head}</head><body>
+<header class="hero"><div class="brand">\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A</div><div class="subtitle">${esc(title)}</div></header>
+<main class="${wide ? "wide" : "wrap"}">${body}</main></body></html>`;
+}
+function customerNav() {
+  return `<nav class="nav"><a href="/?page=tours">\u6700\u65B0\u884C\u7A0B</a><a href="/?page=register">\u610F\u9858\u767B\u8A18</a><a href="/?page=pickup">\u6A5F\u5834\u63A5\u9001\u8CC7\u8A0A</a><a href="/?page=contact">\u806F\u7D61\u9818\u968A</a></nav>`;
+}
+function liffScript(env) {
+  const liffId = env.LIFF_ID || "";
+  const dev = env.ALLOW_DEV_AUTH === "1" && env.ENVIRONMENT !== "production";
+  return `<script>
+window.WANG_LIFF_ID=${JSON.stringify(liffId)}; window.WANG_DEV_AUTH=${dev ? "true" : "false"};
+window.wangEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function wangEnsureSession(){
+  let me=await fetch('/api/customer/me').then(r=>r.ok?r.json():null).catch(()=>null);
+  // A placeholder display name means the real LINE name was never saved;
+  // fall through and refresh the session from LIFF profile below.
+  if(me&&me.displayName&&me.displayName!=='LINE \u5BA2\u4EBA'){window.WANG_CSRF=me.csrfToken;window.WANG_ME=me;return me;}
+  if(window.WANG_LIFF_ID){
+    await new Promise((resolve,reject)=>{const s=document.createElement('script');s.src='https://static.line-scdn.net/liff/edge/2/sdk.js';s.onload=resolve;s.onerror=reject;document.head.appendChild(s);});
+    await liff.init({liffId:window.WANG_LIFF_ID});
+    if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return null;}
+    const idToken=liff.getIDToken();
+    const r=await fetch('/api/customer/session',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({idToken})});
+    if(!r.ok) throw new Error((await r.json().catch(()=>({}))).message||'LINE \u8EAB\u5206\u9A57\u8B49\u5931\u6557');
+    me=await r.json();window.WANG_CSRF=me.csrfToken;window.WANG_ME=me;return me;
+  }
+  if(me){window.WANG_CSRF=me.csrfToken;window.WANG_ME=me;return me;}
+  return null;
+}
+async function wangApi(method,url,body){
+  const r=await fetch(url,{method,headers:{'content-type':'application/json','x-csrf-token':window.WANG_CSRF||''},body:body?JSON.stringify(body):undefined});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(data.message||('\u8ACB\u6C42\u5931\u6557 '+r.status));
+  return data;
+}
+</script>`;
+}
+function devLoginBox(env) {
+  if (!(env.ALLOW_DEV_AUTH === "1" && env.ENVIRONMENT !== "production")) return "";
+  return `<div class="warnbox"><b>\u672C\u6A5F\u958B\u767C mock \u767B\u5165</b>\uFF08\u6B63\u5F0F\u74B0\u5883\u9810\u8A2D\u95DC\u9589\uFF09<br>
+  <label>\u5047 LINE userId</label><input id="devUser" value="dev-user-001">
+  <label>\u5047 LINE \u986F\u793A\u540D\u7A31</label><input id="devName" value="\u6E2C\u8A66\u5BA2\u4EBA">
+  <button class="btn gold" id="devLogin" type="button">\u7528\u5047\u8EAB\u5206\u767B\u5165\u6E2C\u8A66</button></div>
+  <script>document.getElementById('devLogin').onclick=async()=>{const r=await fetch('/api/customer/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({devUserId:devUser.value,displayName:devName.value})});if(r.ok)location.reload();else alert((await r.json()).message);};</script>`;
+}
+function toursPage(tours) {
+  const cards = tours.length ? tours.map((t) => `<article class="card"><span class="badge ${t.registration_open ? "ok" : ""}">${t.registration_open ? "\u958B\u653E\u767B\u8A18" : "\u66AB\u505C\u767B\u8A18"}</span>
+    <h2>${esc(t.title)}</h2><p class="muted">${esc(t.destination || "")} ${t.departure_date ? `\u30FB${esc(t.departure_date)} \u51FA\u767C` : ""}${t.return_date ? `\u30FB${esc(t.return_date)} \u56DE\u7A0B` : ""}</p>
+    <p>${esc(t.summary || "")}</p>${t.itinerary ? `<details><summary><b>\u884C\u7A0B\u8AAA\u660E</b></summary><p style="white-space:pre-line">${esc(t.itinerary)}</p></details>` : ""}
+    ${t.itinerary_url ? `<p><a class="btn gold" href="${esc(t.itinerary_url)}" target="_blank" rel="noopener">\u67E5\u770B\u5B8C\u6574\u884C\u7A0B\u4ECB\u7D39</a></p>` : ""}
+    ${t.notes ? `<p class="muted" style="white-space:pre-line">${esc(t.notes)}</p>` : ""}
+    <p class="muted">\u5718\u8CBB\u4E0D\u516C\u958B\u986F\u793A\uFF1B\u5B8C\u6210\u610F\u9858\u767B\u8A18\u5F8C\uFF0C\u9818\u968A\u6703\u79C1\u8A0A\u901A\u77E5\u3002</p>
+    ${t.registration_open ? `<a class="btn" href="/?page=register&tour=${t.id}">\u767B\u8A18\u9019\u4E00\u5718</a>` : ""}</article>`).join("") : '<div class="card">\u76EE\u524D\u6C92\u6709\u958B\u653E\u4E2D\u7684\u884C\u7A0B\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u770B\uFF0C\u6216\u76F4\u63A5\u5728 LINE \u7559\u8A00\u806F\u7D61\u9818\u968A\u3002</div>';
+  return layout("\u6700\u65B0\u884C\u7A0B", customerNav() + cards);
+}
+function contactPage() {
+  return layout("\u806F\u7D61\u9818\u968A", customerNav() + `<div class="card"><h2>\u76F4\u63A5\u5728 LINE \u7559\u8A00</h2>
+  <p>\u56DE\u5230\u300C\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u300D\u5B98\u65B9\u5E33\u865F\u804A\u5929\u5BA4\uFF0C\u76F4\u63A5\u8F38\u5165\u554F\u984C\u5373\u53EF\uFF0C\u9818\u968A\u6703\u4EBA\u5DE5\u56DE\u8986\u3002</p>
+  <p>\u4E5F\u53EF\u4EE5\u8F38\u5165\u95DC\u9375\u5B57\uFF1A<b>\u6700\u65B0\u884C\u7A0B</b>\u3001<b>\u610F\u9858\u767B\u8A18</b>\u3001<b>\u6A5F\u5834\u63A5\u9001</b>\u3001<b>\u806F\u7D61\u9818\u968A</b>\u3002</p>
+  <p class="muted">\u5718\u8CBB\u53EA\u6703\u79C1\u8A0A\u7D66\u5DF2\u5B8C\u6210\u610F\u9858\u767B\u8A18\u7684\u5BA2\u4EBA\uFF0C\u4E0D\u6703\u516C\u958B\u5728\u7FA4\u7D44\u6216\u884C\u7A0B\u9801\u3002</p></div>`);
+}
+function privacyPage() {
+  return layout("\u96B1\u79C1\u6B0A\u8AAA\u660E", customerNav() + `<div class="card">
+  <h2>\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u96B1\u79C1\u6B0A\u8AAA\u660E</h2>
+  <p class="muted">\u66F4\u65B0\u65E5\u671F\uFF1A2026-12-26</p>
+  <h3>\u8490\u96C6\u7684\u8CC7\u6599</h3>
+  <p>\u7576\u4F60\u900F\u904E LINE \u5B98\u65B9\u5E33\u865F\u958B\u555F\u767B\u8A18\u6216\u63A5\u9001\u9801\u9762\u6642\uFF0C\u7CFB\u7D71\u6703\u53D6\u5F97 LINE \u63D0\u4F9B\u7684\u5167\u90E8\u8B58\u5225\u78BC\u3001\u986F\u793A\u540D\u7A31\u8207\u982D\u50CF\uFF0C\u7528\u4F86\u78BA\u8A8D\u8EAB\u5206\u4E26\u628A\u767B\u8A18\u8CC7\u6599\u7D81\u5B9A\u5230\u4F60\u7684 LINE\u3002\u4F60\u5728\u8868\u55AE\u586B\u5BEB\u7684\u5831\u540D\u59D3\u540D\u3001\u624B\u6A5F\u3001\u53C3\u52A0\u4EBA\u6578\u3001\u540C\u884C\u8005\u3001\u8B77\u7167\u8207\u53F0\u80DE\u8B49\u72C0\u614B\u6216\u6548\u671F\u3001\u4F4F\u5BBF\u9700\u6C42\u8207\u6307\u5B9A\u540C\u623F\u5BA2\u4EBA\u3001\u98F2\u98DF\u9700\u6C42\u3001\u5099\u8A3B\uFF0C\u4EE5\u53CA\u6A5F\u5834\u63A5\u9001\u5730\u5740\u3001\u4EBA\u6578\u3001\u884C\u674E\u8207\u7279\u6B8A\u9700\u6C42\uFF0C\u4E5F\u6703\u4E00\u4F75\u4FDD\u5B58\u3002</p>
+  <h3>\u4F7F\u7528\u76EE\u7684</h3>
+  <p>\u8CC7\u6599\u53EA\u7528\u65BC\u65C5\u904A\u610F\u9858\u767B\u8A18\u3001\u9818\u968A\u806F\u7D61\u3001\u5718\u8CBB\u8207\u884C\u7A0B\u901A\u77E5\u3001\u8A02\u91D1\u78BA\u8A8D\u3001\u51FA\u5718\u5B89\u6392\u3001\u6A5F\u5834\u63A5\u9001\u6392\u8ECA\u8207\u5FC5\u8981\u7684\u552E\u5F8C\u806F\u7E6B\u3002\u5718\u8CBB\u8207\u63A5\u9001\u8ECA\u8F1B\u8CC7\u8A0A\u53EA\u79C1\u8A0A\u7D66\u5DF2\u767B\u8A18\u7684\u5BA2\u4EBA\uFF0C\u4E0D\u516C\u958B\u7D66\u5176\u4ED6\u5BA2\u4EBA\u3002</p>
+  <h3>\u4FDD\u5B58\u8207\u4FDD\u8B77</h3>
+  <p>\u8CC7\u6599\u4FDD\u5B58\u5728\u9818\u968A\u63A7\u5236\u7684 Cloudflare Worker \u8207 D1 \u8CC7\u6599\u5EAB\uFF0C\u5F8C\u53F0\u9700\u767B\u5165\u624D\u80FD\u67E5\u770B\u3002\u6211\u5011\u4E0D\u6703\u8CA9\u552E\u4F60\u7684\u500B\u4EBA\u8CC7\u6599\uFF0C\u4E5F\u4E0D\u6703\u628A\u540D\u55AE\u63D0\u4F9B\u7D66\u7121\u95DC\u7B2C\u4E09\u4EBA\u3002LINE \u8207 Cloudflare \u662F\u63D0\u4F9B\u8A0A\u606F\u50B3\u905E\u3001\u8EAB\u5206\u9A57\u8B49\u3001\u7DB2\u7AD9\u8207\u8CC7\u6599\u5EAB\u670D\u52D9\u7684\u8655\u7406\u8005\uFF1B\u51FA\u5718\u6216\u63A5\u9001\u6240\u5FC5\u9700\u6642\uFF0C\u9818\u968A\u53EF\u80FD\u53EA\u628A\u5FC5\u8981\u7684\u59D3\u540D\u3001\u624B\u6A5F\u6216\u63A5\u9001\u5730\u5740\u63D0\u4F9B\u7D66\u5408\u4F5C\u65C5\u884C\u793E\u3001\u822A\u7A7A\u6216\u4EA4\u901A\u696D\u8005\u3002</p>
+  <h3>\u4FDD\u5B58\u671F\u9593</h3>
+  <p>\u767B\u8A18\u8207\u51FA\u5718\u8CC7\u6599\u4FDD\u5B58\u5230\u8A72\u5718\u7D50\u675F\u53CA\u5B8C\u6210\u5FC5\u8981\u5E33\u52D9\u3001\u5BA2\u8A34\u6216\u6CD5\u898F\u4FDD\u5B58\u671F\u9593\u70BA\u6B62\uFF1B\u4E4B\u5F8C\u522A\u9664\u6216\u53BB\u8B58\u5225\u5316\u3002\u4F60\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u5F8C\uFF0C\u6211\u5011\u6703\u505C\u6B62\u63A8\u64AD\uFF0C\u4E26\u5728\u4E0D\u518D\u9700\u8981\u6642\u522A\u9664\u4E0D\u5FC5\u8981\u7684\u806F\u7D61\u8CC7\u6599\u3002</p>
+  <h3>\u4F60\u7684\u6B0A\u5229</h3>
+  <p>\u4F60\u53EF\u4EE5\u900F\u904E\u300C\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u300DLINE \u5B98\u65B9\u5E33\u865F\u806F\u7D61\u9818\u968A\uFF0C\u8981\u6C42\u67E5\u8A62\u3001\u66F4\u6B63\u3001\u505C\u6B62\u4F7F\u7528\u6216\u522A\u9664\u4F60\u7684\u8CC7\u6599\u3002\u70BA\u78BA\u8A8D\u8EAB\u5206\uFF0C\u6211\u5011\u53EF\u80FD\u8ACB\u4F60\u7528\u539F\u767B\u8A18\u7684 LINE \u6216\u624B\u6A5F\u806F\u7E6B\u3002\u82E5\u8CC7\u6599\u662F\u5B8C\u6210\u5DF2\u5831\u540D\u884C\u7A0B\u3001\u5E33\u52D9\u6216\u6CD5\u898F\u7FA9\u52D9\u6240\u5FC5\u9700\uFF0C\u6211\u5011\u6703\u8AAA\u660E\u7121\u6CD5\u7ACB\u5373\u522A\u9664\u7684\u90E8\u5206\u3002</p>
+  <h3>\u806F\u7D61\u65B9\u5F0F</h3>
+  <p>\u8ACB\u56DE\u5230 LINE \u5B98\u65B9\u5E33\u865F\u300C\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u300D\u804A\u5929\u5BA4\u7559\u8A00\uFF0C\u9818\u968A\u6703\u4EBA\u5DE5\u56DE\u8986\u3002</p>
+  </div>`);
+}
+function termsPage() {
+  return layout("\u4F7F\u7528\u689D\u6B3E", customerNav() + `<div class="card">
+  <h2>\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u4F7F\u7528\u689D\u6B3E</h2>
+  <p class="muted">\u66F4\u65B0\u65E5\u671F\uFF1A2026-12-26</p>
+  <h3>\u610F\u9858\u767B\u8A18</h3>
+  <p>\u672C\u7CFB\u7D71\u7684\u610F\u9858\u767B\u8A18\u7528\u4F86\u7D71\u8A08\u6709\u8208\u8DA3\u53C3\u52A0\u7684\u5BA2\u4EBA\uFF0C\u4E0D\u7B49\u65BC\u5B8C\u6210\u5831\u540D\u3001\u4FDD\u7559\u540D\u984D\u6216\u6210\u7ACB\u65C5\u904A\u5951\u7D04\u3002\u662F\u5426\u6210\u5718\u3001\u5718\u8CBB\u3001\u8A02\u91D1\u3001\u4ED8\u6B3E\u65B9\u5F0F\u3001\u53D6\u6D88\u8207\u9000\u8CBB\u898F\u5247\uFF0C\u4EE5\u9818\u968A\u79C1\u8A0A\u63D0\u4F9B\u7684\u6B63\u5F0F\u884C\u7A0B\u8207\u5951\u7D04\u5167\u5BB9\u70BA\u6E96\u3002</p>
+  <h3>\u8CC7\u6599\u6B63\u78BA\u6027</h3>
+  <p>\u8ACB\u586B\u5BEB\u6B63\u78BA\u7684\u5831\u540D\u59D3\u540D\u3001\u624B\u6A5F\u8207\u63A5\u9001\u5730\u5740\u3002\u8CC7\u6599\u932F\u8AA4\u53EF\u80FD\u9020\u6210\u7121\u6CD5\u806F\u7D61\u3001\u7121\u6CD5\u4FDD\u7559\u540D\u984D\u6216\u63A5\u9001\u5EF6\u8AA4\uFF1B\u8CC7\u6599\u6709\u8B8A\u52D5\u6642\u8ACB\u76E1\u5FEB\u900F\u904E LINE \u5B98\u65B9\u5E33\u865F\u901A\u77E5\u9818\u968A\u3002</p>
+  <h3>\u8A0A\u606F\u901A\u77E5</h3>
+  <p>\u5B8C\u6210\u767B\u8A18\u5F8C\uFF0C\u9818\u968A\u53EF\u80FD\u900F\u904E LINE \u79C1\u8A0A\u5718\u8CBB\u3001\u884C\u7A0B\u7570\u52D5\u3001\u96C6\u5408\u8207\u63A5\u9001\u8CC7\u8A0A\u3002\u82E5\u4F60\u5C01\u9396\u5B98\u65B9\u5E33\u865F\uFF0C\u5C07\u6536\u4E0D\u5230\u9019\u4E9B\u901A\u77E5\uFF0C\u9818\u968A\u53EF\u80FD\u6539\u4EE5\u767B\u8A18\u624B\u6A5F\u806F\u7D61\u3002</p>
+  <h3>\u6A5F\u5834\u63A5\u9001</h3>
+  <p>\u63A5\u9001\u8ECA\u865F\u3001\u6642\u9593\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u8207\u53F8\u6A5F\u8CC7\u8A0A\u4EE5\u9818\u968A\u6700\u5F8C\u79C1\u8A0A\u53CA\u672C\u7CFB\u7D71\u986F\u793A\u70BA\u6E96\u3002\u81E8\u6642\u63DB\u8ECA\u6216\u6539\u6642\u9593\u6642\uFF0C\u7CFB\u7D71\u6703\u901A\u77E5\u53D7\u5F71\u97FF\u5BA2\u4EBA\uFF1B\u8ACB\u63D0\u524D\u5230\u63A5\u9001\u5730\u5740\u7B49\u5019\u4E26\u4FDD\u6301\u624B\u6A5F\u66A2\u901A\u3002</p>
+  <h3>\u7981\u6B62\u884C\u70BA</h3>
+  <p>\u4E0D\u5F97\u5192\u7528\u4ED6\u4EBA\u8EAB\u5206\u767B\u8A18\u3001\u60E1\u610F\u5927\u91CF\u9001\u51FA\u8868\u55AE\u3001\u5E72\u64FE\u7CFB\u7D71\u904B\u4F5C\uFF0C\u6216\u672A\u7D93\u540C\u610F\u53D6\u5F97\u3001\u6563\u5E03\u5176\u4ED6\u5BA2\u4EBA\u7684\u8CC7\u6599\u3002</p>
+  <h3>\u806F\u7D61\u65B9\u5F0F</h3>
+  <p>\u6709\u554F\u984C\u8ACB\u56DE\u5230 LINE \u5B98\u65B9\u5E33\u865F\u300C\u65FA\u65C5\u904A\uFF5C\u5C0F\u4F59\u9818\u968A\u300D\u804A\u5929\u5BA4\u7559\u8A00\u3002</p>
+  </div>`);
+}
+function registerPage(env, tours, fields, preselect) {
+  const visible = fields.filter((f) => f.visible).map((f) => {
+    if (["passport_status", "passport_expiry", "taiwan_permit_status", "taiwan_permit_expiry"].includes(f.field_key))
+      return { ...f, required: 0, label: String(f.label || "").includes("\u9078\u586B") ? f.label : `${f.label}\uFF08\u9078\u586B\uFF09` };
+    return f;
+  });
+  const companionsBox = `<div id="companionsBox"></div>`;
+  let companionsInserted = false;
+  const fieldHtml = visible.map((f) => {
+    if (f.field_key === "companions") return "";
+    const req = f.required ? " required" : "";
+    if (f.field_key === "tour_ids") {
+      if (!tours.length) return `<label>${esc(f.label)}</label><div class="warnbox">\u76EE\u524D\u6C92\u6709\u958B\u653E\u767B\u8A18\u7684\u5718\u5225\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u770B\uFF0C\u6216\u56DE LINE \u806F\u7D61\u9818\u968A\u3002</div>`;
+      return `<label>${esc(f.label)}${f.required ? " *" : ""}</label>` + tours.map((t) => `<label style="font-weight:700"><input type="checkbox" name="tour_ids" value="${t.id}" data-departure="${esc(t.departure_date || "")}" style="width:24px;height:24px" ${String(preselect) === String(t.id) ? "checked" : ""}> ${esc(t.title)}${t.departure_date ? "\uFF08" + esc(t.departure_date) + "\uFF09" : ""}</label>`).join("");
+    }
+    if (f.type === "textarea") return `<label>${esc(f.label)}${f.required ? " *" : ""}</label><textarea name="${esc(f.field_key)}"${req} maxlength="${f.field_key === "note" ? 1e3 : 2e3}"></textarea>`;
+    if (f.type === "select") {
+      const opts = JSON.parse(f.options_json || "[]");
+      if (f.field_key === "passport_status" || f.field_key === "taiwan_permit_status")
+        return `<label>${esc(f.label)}</label>` + opts.map((o) => `<label style="font-weight:700"><input type="radio" name="${esc(f.field_key)}" value="${esc(o)}" style="width:24px;height:24px"> ${esc(o)}</label>`).join("");
+      return `<label>${esc(f.label)}${f.required ? " *" : ""}</label><select name="${esc(f.field_key)}"${req}><option value="">\u8ACB\u9078\u64C7</option>${opts.map((o) => `<option>${esc(o)}</option>`).join("")}</select>`;
+    }
+    if (f.type === "multiselect") {
+      const opts = JSON.parse(f.options_json || "[]");
+      return `<label>${esc(f.label)}${f.required ? " *" : ""}</label>` + opts.map((o) => `<label style="font-weight:700"><input type="checkbox" name="${esc(f.field_key)}" value="${esc(o)}" style="width:24px;height:24px"> ${esc(o)}</label>`).join("");
+    }
+    const type = f.type === "number" ? "number" : f.type === "date" ? "date" : "text";
+    const maxLen = { real_name: 80, phone: 20, companions: 500, note: 1e3 }[f.field_key] || 200;
+    const extra = f.field_key === "phone" ? ' inputmode="tel" placeholder="09xxxxxxxx"' : f.field_key === "people" ? ' min="1" max="20" value="1"' : ` maxlength="${maxLen}"`;
+    const html2 = `<label>${esc(f.label)}${f.required ? " *" : ""}</label><input type="${type}" name="${esc(f.field_key)}"${req}${extra}>`;
+    if (f.field_key === "people") {
+      companionsInserted = true;
+      return html2 + companionsBox;
+    }
+    return html2;
+  }).join("") + (companionsInserted ? "" : companionsBox);
+  return layout("\u610F\u9858\u767B\u8A18", customerNav() + devLoginBox(env) + `
+  <div class="card"><div id="who" class="muted">\u78BA\u8A8D\u8EAB\u5206\u4E2D\uFF0C\u8ACB\u7A0D\u5019\u2026</div>
+  ${tours.length ? "" : '<div class="warnbox">\u76EE\u524D\u6C92\u6709\u958B\u653E\u767B\u8A18\u7684\u5718\u5225\uFF0C\u8868\u55AE\u66AB\u6642\u4E0D\u80FD\u586B\u5BEB\u3002\u8ACB\u7A0D\u5F8C\u518D\u770B\uFF0C\u6216\u56DE LINE \u806F\u7D61\u9818\u968A\uFF1A<a href="/?page=contact">\u806F\u7D61\u9818\u968A</a></div>'}
+  <form id="regForm"><fieldset id="regFieldset" disabled style="border:0;padding:0;margin:0;min-width:0">${fieldHtml}  <div class="card" style="margin:14px 0"><div style="font-size:19px;font-weight:900">\u4F4F\u5BBF\u9700\u6C42</div>
+  <label style="font-weight:700"><input type="radio" name="room_type" value="single" style="width:24px;height:24px"> \u55AE\u4EBA\u623F</label>
+  <label style="font-weight:700"><input type="radio" name="room_type" value="double" style="width:24px;height:24px"> \u96D9\u4EBA\u623F</label>
+  <label style="font-weight:700"><input type="radio" name="room_type" value="unspecified" checked style="width:24px;height:24px"> \u7531\u9818\u968A\u5B89\u6392</label>
+  <div id="roommateBox" style="display:none"><label>\u8DDF\u54EA\u4F4D\u5BA2\u4EBA\u540C\u623F\uFF08\u8ACB\u586B\u5C0D\u65B9\u59D3\u540D\uFF09*</label>
+  <input name="roommate_name" maxlength="80" placeholder="\u4F8B\uFF1A\u738B\u5C0F\u660E\uFF08\u5C0D\u65B9\u81EA\u5DF1\u5831\u540D\u4E5F\u53EF\u4EE5\u586B\uFF09">
+  <p class="muted">\u5C0D\u65B9\u4E5F\u8981\u5728\u4ED6\u7684\u767B\u8A18\u88E1\u586B\u96D9\u4EBA\u623F\u4E26\u6307\u5B9A\u4F60\uFF0C\u9818\u968A\u624D\u77E5\u9053\u4F60\u5011\u8981\u7761\u540C\u4E00\u623F\u3002</p></div></div>
+  <div class="card" style="margin:14px 0"><div style="font-size:19px;font-weight:900">\u662F\u5426\u9700\u8981\u6A5F\u5834\u63A5\u9001</div>
+  <label style="font-weight:700"><input type="radio" name="pickup_needed" value="need" style="width:24px;height:24px"> \u9700\u8981\u6A5F\u5834\u63A5\u9001\uFF08\u4F86\u56DE\u540C\u4E00\u500B\u5730\u5740\uFF09</label>
+  <label style="font-weight:700"><input type="radio" name="pickup_needed" value="none" style="width:24px;height:24px"> \u4E0D\u9700\u8981\uFF0C\u81EA\u884C\u524D\u5F80</label>
+  <div id="pickupAddressBox" style="display:none"><label>\u63A5\u9001\u5730\u5740\uFF08\u9078\u586B\uFF09</label>
+  <input name="pickup_address" maxlength="300" placeholder="\u8ACB\u586B\u5B8C\u6574\u5730\u5740\uFF0C\u65B9\u4FBF\u53F8\u6A5F\u627E">
+  <p class="muted">\u53EF\u4EE5\u5148\u586B\u5730\u5740\uFF0C\u6216\u4E4B\u5F8C\u5230\u300C\u6A5F\u5834\u63A5\u9001\u8CC7\u8A0A\u300D\u9801\u88DC\u586B\uFF1B\u9818\u968A\u6392\u597D\u8ECA\u6703\u79C1\u8A0A\u7B2C\u5E7E\u8ECA\u3001\u6642\u9593\u8207\u53F8\u6A5F\u96FB\u8A71\u3002</p></div></div>
+
+  <p class="muted">\u8CC7\u6599\u53EA\u4F9B\u9818\u968A\u806F\u7D61\u8207\u51FA\u5718\u5B89\u6392\uFF0C\u4E0D\u516C\u958B\u7D66\u5176\u4ED6\u5BA2\u4EBA\u3002\u7CFB\u7D71\u6703\u81EA\u52D5\u7D81\u5B9A\u4F60\u7684 LINE\uFF0C\u4E4B\u5F8C\u5718\u8CBB\u53EA\u79C1\u8A0A\u7D66\u4F60\u3002\u9001\u51FA\u5373\u8868\u793A\u4F60\u5DF2\u95B1\u8B80<a href="/?page=privacy">\u96B1\u79C1\u6B0A\u8AAA\u660E</a>\u8207<a href="/?page=terms">\u4F7F\u7528\u689D\u6B3E</a>\u3002</p>
+  <div id="msg"></div><button class="btn" type="submit" id="regSubmit">\u9001\u51FA\u610F\u9858\u767B\u8A18</button></fieldset></form></div>
+  ${liffScript(env)}<script>
+  const HAS_OPEN_TOURS=${tours.length ? "true" : "false"};
+  let formReady=false,summaryShown=false,submittedOnce=false,confirmed=false;
+  function setRegEnabled(on){formReady=!!on;document.getElementById('regFieldset').disabled=!on||!HAS_OPEN_TOURS;}
+  const DOC_OPTIONS=['\u6548\u671F\u6B63\u5E38','\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708','\u5DF2\u904E\u671F','\u5C1A\u672A\u8FA6\u8B49','\u4E0D\u78BA\u5B9A'];
+  function peopleCount(){const el=regForm.querySelector('[name="people"]');
+    const n=parseInt(el?el.value:'1',10);return Number.isFinite(n)?Math.min(20,Math.max(1,n)):1;}
+  function collectCompanions(){
+    return [...document.querySelectorAll('#companionsBox [data-companion]')].map(block=>{
+      const get=sel=>block.querySelector(sel);
+      const radio=name=>{const c=block.querySelector('input[name="'+name+'"]:checked');return c?c.value:'';};
+      const i=block.dataset.companion;
+      return {name:get('.comp-name').value.trim(),
+        passport_status:radio('comp'+i+'_passport_status'),passport_expiry:get('.comp-passport-expiry').value,
+        taiwan_permit_status:radio('comp'+i+'_taiwan_permit_status'),taiwan_permit_expiry:get('.comp-permit-expiry').value};
+    });
+  }
+  function companionDocHtml(i,prefix,label,value,expiry){
+    const radios=DOC_OPTIONS.map(o=>'<label style="font-weight:700"><input type="radio" name="comp'+i+'_'+prefix+'_status" value="'+o+'" style="width:24px;height:24px"'+(value===o?' checked':'')+'> '+o+'</label>').join('');
+    return '<label>'+label+'\u72C0\u614B\uFF08\u9078\u586B\uFF09</label>'+radios
+      +'<label>'+label+'\u6548\u671F\uFF08\u9078\u586B\uFF09</label><input type="date" class="comp-'+(prefix==='passport'?'passport':'permit')+'-expiry" value="'+wangEsc(expiry||'')+'">'
+      +'<div class="comp-warn" data-doc="'+prefix+'" style="margin-top:10px"></div>';
+  }
+  function renderCompanions(values){
+    const box=document.getElementById('companionsBox');if(!box)return;
+    const current=values||collectCompanions();
+    const need=peopleCount()-1;
+    if(!need){box.innerHTML='';return;}
+    let html='<div class="warnbox" style="margin-top:14px">\u53C3\u52A0 '+(need+1)+' \u4EBA\uFF0C\u8ACB\u586B\u6BCF\u4F4D\u540C\u884C\u8005\u7684\u5B8C\u6574\u8CC7\u6599\uFF08\u59D3\u540D\u5FC5\u586B\uFF0C\u8B77\u7167\uFF0F\u53F0\u80DE\u8B49\u72C0\u614B\u8207\u6548\u671F\u9078\u586B\uFF09\u3002\u8B49\u4EF6\u865F\u78BC\u4E0D\u7528\u5728\u9019\u88E1\u586B\uFF0C\u9818\u968A\u4E4B\u5F8C\u6703\u518D\u8DDF\u4F60\u78BA\u8A8D\u3002</div>';
+    for(let i=0;i<need;i++){
+      const c=current[i]||{};
+      html+='<div class="card" data-companion="'+i+'" style="margin:12px 0"><div style="font-size:19px;font-weight:900">\u540C\u884C\u8005 '+(i+1)+'</div>'
+        +'<label>\u540C\u884C\u8005\u59D3\u540D *</label><input class="comp-name" maxlength="80" value="'+wangEsc(c.name||'')+'" placeholder="\u8ACB\u586B\u672C\u540D">'
+        +companionDocHtml(i,'passport','\u8B77\u7167',c.passport_status,c.passport_expiry)
+        +companionDocHtml(i,'taiwan_permit','\u53F0\u80DE\u8B49',c.taiwan_permit_status,c.taiwan_permit_expiry)
+        +'</div>';
+    }
+    box.innerHTML=html;
+    updateCompanionDocs();
+  }
+  let roomTouched=false,autoRoommate='';
+  function roomTypeVal(){const c=regForm.querySelector('input[name="room_type"]:checked');return c?c.value:'unspecified';}
+  function setRoomType(v){regForm.querySelectorAll('input[name="room_type"]').forEach(x=>{x.checked=x.value===v;});}
+  function updateRoomUI(){
+    const box=document.getElementById('roommateBox');
+    const mateEl=regForm.querySelector('[name="roommate_name"]');
+    // 2+ people default to a double room shared with the companions,
+    // until the guest picks a room type themselves.
+    if(peopleCount()>=2&&!roomTouched){
+      setRoomType('double');
+      const names=collectCompanions().map(c=>c.name).filter(Boolean).join('\u3001');
+      if(names&&(!mateEl.value||mateEl.value===autoRoommate)){mateEl.value=names;autoRoommate=names;}
+    }
+    if(box)box.style.display=roomTypeVal()==='double'?'':'none';
+  }
+  regForm.querySelectorAll('input[name="room_type"]').forEach(x=>{
+    x.addEventListener('change',()=>{roomTouched=true;updateRoomUI();});
+  });
+  function updatePickupUI(){
+    const c=regForm.querySelector('input[name="pickup_needed"]:checked');
+    const box=document.getElementById('pickupAddressBox');
+    if(box)box.style.display=c&&c.value==='need'?'':'none';
+  }
+  regForm.querySelectorAll('input[name="pickup_needed"]').forEach(x=>{
+    x.addEventListener('change',updatePickupUI);x.addEventListener('input',updatePickupUI);
+  });
+  function updateCompanionDocs(){
+    const parse=v=>{const m=String(v||'').match(/^(d{4})-(d{2})-(d{2})$/);return m?new Date(Date.UTC(+m[1],+m[2]-1,+m[3])):null;};
+    const deps=[...regForm.querySelectorAll('input[name="tour_ids"]:checked')].map(c=>parse(c.dataset.departure)).filter(Boolean);
+    const base=deps.length?new Date(Math.min(...deps)):parse(new Date().toISOString().slice(0,10));
+    const limit=new Date(base);limit.setUTCMonth(limit.getUTCMonth()+6);
+    document.querySelectorAll('#companionsBox [data-companion]').forEach(block=>{
+      const i=block.dataset.companion;
+      const name=(block.querySelector('.comp-name').value||'').trim()||('\u540C\u884C\u8005 '+(Number(i)+1));
+      [['passport','\u8B77\u7167','.comp-passport-expiry'],['taiwan_permit','\u53F0\u80DE\u8B49','.comp-permit-expiry']].forEach(([prefix,label,sel])=>{
+        const expiryEl=block.querySelector(sel);
+        const warn=block.querySelector('.comp-warn[data-doc="'+prefix+'"]');
+        const radios=[...block.querySelectorAll('input[name="comp'+i+'_'+prefix+'_status"]')];
+        const getStatus=()=>{const c=radios.find(x=>x.checked);return c?c.value:'';};
+        const expiry=parse(expiryEl.value);
+        if(!expiry){
+          const selected=getStatus();
+          warn.innerHTML=selected==='\u5C1A\u672A\u8FA6\u8B49'
+            ?'<div class="warnbox">'+wangEsc(name)+' '+label+'\u5C1A\u672A\u8FA6\u8B49\uFF1A\u8ACB\u76E1\u5FEB\u8FA6\u7406\uFF0C\u9818\u968A\u6703\u518D\u63D0\u9192\u3002</div>'
+            :(selected?'<div class="warnbox">'+wangEsc(name)+' '+label+'\u672A\u586B\u6548\u671F\uFF08\u9078\u586B\uFF09\uFF0C\u5DF2\u4FDD\u7559\u4F60\u9078\u7684\u300C'+wangEsc(selected)+'\u300D\uFF0C\u9818\u968A\u6703\u518D\u78BA\u8A8D\u3002</div>':'');
+          return;
+        }
+        let derived='\u6548\u671F\u6B63\u5E38',msg='';
+        if(expiry<=base){derived='\u5DF2\u904E\u671F';msg=name+' '+label+'\u6548\u671F\u5DF2\u904E\u671F\u6216\u51FA\u767C\u524D\u5230\u671F\uFF0C\u9700\u63DB\u8B49\u3002';}
+        else if(expiry<limit){derived='\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708';msg=name+' '+label+'\u6548\u671F\u8DDD\u51FA\u767C\u65E5\u4E0D\u8DB3 6 \u500B\u6708\uFF0C\u53EF\u80FD\u9700\u63DB\u8B49\uFF0C\u9818\u968A\u6703\u518D\u78BA\u8A8D\u3002';}
+        const before=getStatus();
+        radios.forEach(x=>{x.checked=x.value===derived;});
+        if(before&&before!==derived)msg=(msg?msg+' ':'')+'\u4F60\u9078\u7684'+label+'\u72C0\u614B\u8207\u65E5\u671F\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u81EA\u52D5\u6539\u70BA\u300C'+derived+'\u300D\u3002';
+        warn.innerHTML=msg?'<div class="warnbox">'+wangEsc(msg)+'</div>':'<div class="okbox">'+wangEsc(name)+' '+label+'\u6548\u671F\u6B63\u5E38\uFF08\u8DDD\u51FA\u767C\u65E5 6 \u500B\u6708\u4EE5\u4E0A\uFF09\u3002</div>';
+      });
+    });
+  }
+  window.__wangCompanionUpdater=updateCompanionDocs;
+  document.addEventListener('input',ev=>{
+    if(ev.target&&ev.target.name==='people'){renderCompanions();updateRoomUI();}
+    else if(ev.target&&ev.target.closest&&ev.target.closest('#companionsBox')){updateCompanionDocs();updateRoomUI();}
+  });
+  document.addEventListener('change',ev=>{
+    if(ev.target&&ev.target.name==='people'){renderCompanions();updateRoomUI();}
+    else if(ev.target&&ev.target.closest&&ev.target.closest('#companionsBox')){updateCompanionDocs();updateRoomUI();}
+    else if(ev.target&&ev.target.name==='tour_ids')updateCompanionDocs();
+  });
+  function collectForm(){const fd=new FormData(regForm);const body={tour_ids:fd.getAll('tour_ids').map(Number)};
+    for(const [k,v] of fd.entries()){if(k==='tour_ids')continue;if(body[k]===undefined)body[k]=v;else if(Array.isArray(body[k]))body[k].push(v);else body[k]=[body[k],v];}
+    body.companions_detail=collectCompanions();
+    body.companions=body.companions_detail.map(c=>c.name).filter(Boolean).join('\u3001');
+    return body;}
+  function applyForm(data){if(!data)return;
+    for(const [k,v] of Object.entries(data)){
+      if(k==='companions_detail'||k==='companions')continue;
+      const els=[...regForm.querySelectorAll('[name="'+k+'"]')];if(!els.length)continue;
+      const vals=(Array.isArray(v)?v:[v]).map(String);
+      if(els[0].type==='checkbox'||els[0].type==='radio') els.forEach(el=>{el.checked=vals.includes(el.value);});
+      else els[0].value=v??'';
+    }
+    if(data.room_type){roomTouched=true;autoRoommate=data.roommate_name||'';}
+    if(Array.isArray(data.companions_detail))renderCompanions(data.companions_detail);
+    else if(data.companions)renderCompanions(String(data.companions).split(/[\u3001,\uFF0C;\uFF1B\\n]+/).map(x=>x.trim()).filter(Boolean).map(name=>({name})));
+    else renderCompanions([]);
+    regForm.querySelectorAll('input[type="date"]').forEach(el=>el.dispatchEvent(new Event('change')));
+    updateCompanionDocs();updateRoomUI();updatePickupUI();
+  }
+  let draftTimer=null;
+  function saveDraft(){clearTimeout(draftTimer);draftTimer=setTimeout(()=>{try{if(window.WANG_ME)localStorage.setItem('wang-reg-draft',JSON.stringify({customerId:window.WANG_ME.id,at:Date.now(),data:collectForm()}));}catch(e){}},300);}
+  regForm.addEventListener('input',()=>{if(formReady)saveDraft();});regForm.addEventListener('change',()=>{if(formReady)saveDraft();});
+  function onRegEdited(){
+    if(!formReady)return;
+    confirmed=false;
+    if(summaryShown){
+      summaryShown=false;
+      msg.innerHTML='<div class="warnbox">\u8CC7\u6599\u5DF2\u8B8A\u66F4\uFF0C\u525B\u624D\u7684\u78BA\u8A8D\u6458\u8981\u5DF2\u4F5C\u5EE2\uFF0C\u8ACB\u91CD\u65B0\u6309\u300C\u9001\u51FA\u610F\u9858\u767B\u8A18\u300D\u78BA\u8A8D\u5F8C\u518D\u9001\u51FA\u3002</div>';
+      const b=document.getElementById('regSubmit');if(b)b.style.display='';
+    }else if(submittedOnce){
+      msg.innerHTML='<div class="warnbox">\u8CC7\u6599\u5DF2\u4FEE\u6539\uFF0C\u5C1A\u672A\u9001\u51FA\u3002\u78BA\u8A8D\u5F8C\u8ACB\u6309\u300C\u9001\u51FA\u610F\u9858\u767B\u8A18\u300D\u66F4\u65B0\u3002</div>';
+    }
+  }
+  regForm.addEventListener('input',onRegEdited);regForm.addEventListener('change',onRegEdited);
+  regForm.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName!=='TEXTAREA')e.preventDefault();});
+  renderCompanions([]);updateRoomUI();updatePickupUI();
+  wangEnsureSession().then(async me=>{
+    who.textContent=me?('\u5DF2\u7D81\u5B9A LINE\uFF1A'+me.displayName+'\u3002\u8ACB\u586B\u5831\u540D\u672C\u540D\uFF0C\u5169\u8005\u53EF\u4EE5\u4E0D\u540C\u3002'):'\u5C1A\u672A\u5B8C\u6210 LINE \u8EAB\u5206\u9A57\u8B49\uFF0C\u8ACB\u5F9E LINE \u5716\u6587\u9078\u55AE\u958B\u555F\u6B64\u9801\u3002';
+    if(!me)return;
+    if(!HAS_OPEN_TOURS){msg.innerHTML='<div class="warnbox">\u76EE\u524D\u6C92\u6709\u958B\u653E\u767B\u8A18\u7684\u5718\u5225\uFF0C\u8ACB\u56DE LINE \u806F\u7D61\u9818\u968A\u3002</div>';return;}
+    let draftWrap=null;try{draftWrap=JSON.parse(localStorage.getItem('wang-reg-draft')||'null');}catch(e){}
+    const draft=draftWrap&&draftWrap.customerId===me.id&&Date.now()-(draftWrap.at||0)<7*864e5?draftWrap.data:null;
+    if(draftWrap&&!draft){try{localStorage.removeItem('wang-reg-draft');}catch(e){}}
+    if(draft&&(draft.real_name||draft.phone)){applyForm(draft);setRegEnabled(true);msg.innerHTML='<div class="okbox">\u5DF2\u5E36\u56DE\u4F60\u4E0A\u6B21\u672A\u9001\u51FA\u7684\u586B\u5BEB\u5167\u5BB9\uFF0C\u78BA\u8A8D\u5F8C\u518D\u6309\u9001\u51FA\u3002</div>';return;}
+    try{const r=await wangApi('GET','/api/my/registration-profile');
+      if(r.profile){const keepTour=[...regForm.querySelectorAll('input[name="tour_ids"]:checked')].map(c=>c.value);
+        applyForm(r.profile);
+        if(keepTour.length)regForm.querySelectorAll('input[name="tour_ids"]').forEach(c=>{c.checked=keepTour.includes(c.value);});
+        msg.innerHTML='<div class="okbox">\u5DF2\u5E36\u5165\u4F60\u4E0A\u6B21\u767B\u8A18\u7684\u8CC7\u6599\uFF0C\u8981\u4FEE\u6539\u76F4\u63A5\u6539\uFF0C\u9001\u51FA\u5F8C\u66F4\u65B0\u540C\u4E00\u7B46\uFF0C\u4E0D\u6703\u91CD\u8907\u767B\u8A18\u3002</div>';}
+    }catch(e){}
+    setRegEnabled(true);
+  }).catch(e=>{who.innerHTML='<span class="err">'+wangEsc(e.message)+'</span>';});
+
+  (function(){
+    const parse=v=>{const m=String(v||'').match(/^(d{4})-(d{2})-(d{2})$/);return m?new Date(Date.UTC(+m[1],+m[2]-1,+m[3])):null;};
+    function bindDoc(statusName,expiryName,docName){
+      const statusEls=[...regForm.querySelectorAll('[name="'+statusName+'"]')];
+      const expiryEl=regForm.querySelector('[name="'+expiryName+'"]');
+      if(!statusEls.length||!expiryEl) return;
+      const getStatus=()=>{const c=statusEls.find(x=>x.checked);return c?c.value:'';};
+      const setStatus=v=>statusEls.forEach(x=>{x.checked=x.value===v;});
+      const warn=document.createElement('div');warn.style.marginTop='10px';expiryEl.after(warn);
+      function update(){
+        const expiry=parse(expiryEl.value);
+        if(!expiry){
+          // Expiry is optional: keep any self-selected status and only
+          // remind that the leader will confirm it later.
+          const selected=getStatus();
+          warn.innerHTML=selected==='\u5C1A\u672A\u8FA6\u8B49'
+            ?'<div class="warnbox">'+docName+'\u5C1A\u672A\u8FA6\u8B49\uFF1A\u8ACB\u76E1\u5FEB\u8FA6\u7406\uFF0C\u9818\u968A\u6703\u518D\u63D0\u9192\u3002</div>'
+            :(selected?'<div class="warnbox">'+docName+'\u672A\u586B\u6548\u671F\uFF08\u9078\u586B\uFF09\uFF0C\u5DF2\u4FDD\u7559\u4F60\u9078\u7684\u300C'+selected+'\u300D\uFF0C\u9818\u968A\u6703\u518D\u78BA\u8A8D\u3002</div>':'');
+          return;
+        }
+        const deps=[...regForm.querySelectorAll('input[name="tour_ids"]:checked')].map(c=>parse(c.dataset.departure)).filter(Boolean);
+        const base=deps.length?new Date(Math.min(...deps)):parse(new Date().toISOString().slice(0,10));
+        const limit=new Date(base);limit.setUTCMonth(limit.getUTCMonth()+6);
+        let derived='\u6548\u671F\u6B63\u5E38',msg='';
+        if(expiry<=base){derived='\u5DF2\u904E\u671F';msg=docName+'\u6548\u671F\u5DF2\u904E\u671F\u6216\u51FA\u767C\u524D\u5230\u671F\uFF0C\u9700\u63DB\u8B49\u3002';}
+        else if(expiry<limit){derived='\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708';msg=docName+'\u6548\u671F\u8DDD\u51FA\u767C\u65E5\u4E0D\u8DB3 6 \u500B\u6708\uFF0C\u53EF\u80FD\u9700\u63DB\u8B49\uFF0C\u9818\u968A\u6703\u518D\u78BA\u8A8D\u3002';}
+        const before=getStatus();
+        setStatus(derived);
+        if(before&&before!==derived) msg=(msg?msg+' ':'')+'\u4F60\u9078\u7684'+docName+'\u72C0\u614B\u8207\u65E5\u671F\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u81EA\u52D5\u6539\u70BA\u300C'+derived+'\u300D\u3002';
+        warn.innerHTML=msg?'<div class="warnbox">'+msg+'</div>':'<div class="okbox">'+docName+'\u6548\u671F\u6B63\u5E38\uFF08\u8DDD\u51FA\u767C\u65E5 6 \u500B\u6708\u4EE5\u4E0A\uFF09\u3002</div>';
+      }
+      statusEls.forEach(x=>{x.addEventListener('change',update);x.addEventListener('input',update);});
+      expiryEl.addEventListener('change',update);expiryEl.addEventListener('input',update);
+      regForm.querySelectorAll('input[name="tour_ids"]').forEach(c=>{c.addEventListener('change',update);c.addEventListener('input',update);});
+      return update;
+    }
+    window.__wangDocUpdaters=[bindDoc('passport_status','passport_expiry','\u8B77\u7167'),bindDoc('taiwan_permit_status','taiwan_permit_expiry','\u53F0\u80DE\u8B49')];
+  })();
+  confirmed=false;
+  async function doSubmit(body){
+    const r=await wangApi('POST','/api/registrations',body);
+    try{localStorage.removeItem('wang-reg-draft');}catch(e){}
+    msg.innerHTML='<div class="okbox">\u767B\u8A18\u5B8C\u6210\uFF1A'+wangEsc(r.titles.join('\u3001'))+'\u3002\u9818\u968A\u4E4B\u5F8C\u6703\u79C1\u8A0A\u5718\u8CBB\u8207\u5F8C\u7E8C\u8CC7\u8A0A\u3002</div>'+((r.passportWarnings||[]).length?'<div class="warnbox">\u8B49\u4EF6\u63D0\u9192\uFF1A'+wangEsc(r.passportWarnings.join(' '))+'</div>':'');
+    confirmed=false;summaryShown=false;submittedOnce=true;
+  }
+  regForm.onsubmit=async e=>{e.preventDefault();
+    if(!window.WANG_ME){msg.innerHTML='<div class="err">\u8ACB\u5148\u5B8C\u6210 LINE \u8EAB\u5206\u9A57\u8B49\u3002</div>';return;}
+    (window.__wangDocUpdaters||[]).forEach(u=>{if(u)u();});
+    updateCompanionDocs();
+    const body=collectForm();
+    if(!body.tour_ids.length){msg.innerHTML='<div class="err">\u8ACB\u81F3\u5C11\u9078\u64C7\u4E00\u500B\u5718\u5225\u3002</div>';return;}
+    const badComp=body.companions_detail.findIndex(c=>!c.name);
+    if(badComp>=0){msg.innerHTML='<div class="err">\u8ACB\u586B\u7B2C '+(badComp+1)+' \u4F4D\u540C\u884C\u8005\u59D3\u540D\uFF08\u53C3\u52A0\u4EBA\u6578 '+(body.companions_detail.length+1)+' \u4EBA\uFF0C\u6BCF\u4F4D\u540C\u884C\u8005\u90FD\u8981\u586B\uFF09\u3002</div>';
+      const el=document.querySelector('#companionsBox [data-companion="'+badComp+'"] .comp-name');
+      if(el){el.scrollIntoView({behavior:'smooth',block:'center'});el.focus();}
+      return;}
+    if(body.room_type==='double'&&!(body.roommate_name||'').trim()){
+      msg.innerHTML='<div class="err">\u9078\u96D9\u4EBA\u623F\u8ACB\u586B\u8DDF\u54EA\u4F4D\u5BA2\u4EBA\u540C\u623F\uFF08\u5C0D\u65B9\u59D3\u540D\uFF09\u3002</div>';
+      const el=regForm.querySelector('[name="roommate_name"]');
+      if(el){el.scrollIntoView({behavior:'smooth',block:'center'});el.focus();}
+      return;}
+    if(!confirmed){
+      const tours=[...regForm.querySelectorAll('input[name="tour_ids"]:checked')].map(c=>c.closest('label').textContent.trim());
+      const dietaryText=Array.isArray(body.dietary)?body.dietary.join('\u3001'):(body.dietary||'');
+      const compLines=body.companions_detail.length?body.companions_detail.map((c,i)=>'\u540C\u884C\u8005 '+(i+1)+'\uFF1A'+wangEsc(c.name)
+        +'\uFF08\u8B77\u7167 '+wangEsc(c.passport_status||'\u672A\u586B')+(c.passport_expiry?' '+wangEsc(c.passport_expiry):'')
+        +'\uFF1B\u53F0\u80DE\u8B49 '+wangEsc(c.taiwan_permit_status||'\u672A\u586B')+(c.taiwan_permit_expiry?' '+wangEsc(c.taiwan_permit_expiry):'')+'\uFF09').join('<br>'):'\u540C\u884C\u8005\uFF1A\u7121';
+      msg.innerHTML='<div class="warnbox"><b>\u8ACB\u78BA\u8A8D\u5F8C\u518D\u9001\u51FA</b><br>\u5718\u5225\uFF1A'+wangEsc(tours.join('\u3001'))+'<br>\u59D3\u540D\uFF1A'+wangEsc(body.real_name||'')+'<br>\u624B\u6A5F\uFF1A'+wangEsc(body.phone||'')+'<br>\u53C3\u52A0\u4EBA\u6578\uFF1A'+wangEsc(body.people||'1')+' \u4EBA<br>'+compLines+'<br>\u4F4F\u5BBF\uFF1A'+wangEsc({single:'\u55AE\u4EBA\u623F',double:'\u96D9\u4EBA\u623F\uFF08\u540C\u623F\uFF1A'+(body.roommate_name||'')+'\uFF09',unspecified:'\u7531\u9818\u968A\u5B89\u6392'}[body.room_type]||'\u7531\u9818\u968A\u5B89\u6392')+'<br>\u6A5F\u5834\u63A5\u9001\uFF1A'+wangEsc(body.pickup_needed==='need'?('\u9700\u8981'+((body.pickup_address||'').trim()?'\uFF08\u5730\u5740\uFF1A'+body.pickup_address.trim()+'\uFF09':'\uFF08\u5730\u5740\u5F85\u88DC\uFF0C\u4E4B\u5F8C\u5230\u6A5F\u5834\u63A5\u9001\u9801\u88DC\u586B\uFF09')):(body.pickup_needed==='none'?'\u4E0D\u9700\u8981':'\u672A\u586B'))+'<br>\u98F2\u98DF\uFF1A'+wangEsc(dietaryText||'\u7121')+'<br>\u5099\u8A3B\uFF1A'+wangEsc(body.note||'\u7121')+'<br>\u8B77\u7167\uFF1A'+wangEsc(body.passport_status||'\u672A\u586B')+(body.passport_expiry?'\uFF08\u6548\u671F '+wangEsc(body.passport_expiry)+'\uFF09':'')+'<br>\u53F0\u80DE\u8B49\uFF1A'+wangEsc(body.taiwan_permit_status||'\u672A\u586B')+(body.taiwan_permit_expiry?'\uFF08\u6548\u671F '+wangEsc(body.taiwan_permit_expiry)+'\uFF09':'')+'<br><button type="button" class="btn" id="confirmSend">\u78BA\u8A8D\u9001\u51FA\u767B\u8A18</button> <button type="button" class="btn alt" id="backEdit">\u8FD4\u56DE\u4FEE\u6539</button></div>';
+      summaryShown=true;
+      const regSubmit=document.getElementById('regSubmit');if(regSubmit)regSubmit.style.display='none';
+      document.getElementById('confirmSend').onclick=async ev=>{ev.target.disabled=true;ev.target.textContent='\u9001\u51FA\u4E2D\u2026';const backBtn=document.getElementById('backEdit');if(backBtn)backBtn.disabled=true;confirmed=true;(window.__wangDocUpdaters||[]).forEach(u=>{if(u)u();});updateCompanionDocs();try{await doSubmit(collectForm());if(regSubmit)regSubmit.style.display='';}catch(err){summaryShown=false;msg.innerHTML='<div class="err">'+wangEsc(err.message)+'</div>';if(regSubmit)regSubmit.style.display='';}};
+      document.getElementById('backEdit').onclick=()=>{summaryShown=false;msg.innerHTML='';if(regSubmit)regSubmit.style.display='';};
+      msg.scrollIntoView({behavior:'smooth',block:'center'});
+      return;
+    }
+    try{await doSubmit(body);}catch(err){msg.innerHTML='<div class="err">'+wangEsc(err.message)+'</div>';}};
+  </script>`);
+}
+function pickupPage(env) {
+  return layout("\u6A5F\u5834\u63A5\u9001\u8CC7\u8A0A", customerNav() + devLoginBox(env) + `
+  <div class="card"><div id="who" class="muted">\u78BA\u8A8D\u8EAB\u5206\u4E2D\uFF0C\u8ACB\u7A0D\u5019\u2026</div>
+  <label>\u9078\u64C7\u5DF2\u767B\u8A18\u7684\u5718\u5225</label><select id="tourSel" disabled></select>
+  <div class="warnbox">\u51FA\u767C\u8207\u56DE\u7A0B\u7D81\u5B9A\u540C\u4E00\u500B\u63A5\u9001\u5730\u5740\uFF0C\u4E0D\u80FD\u53EA\u9078\u55AE\u8D9F\u3002\u9818\u968A\u6703\u5206\u5225\u6392\u53BB\u7A0B\u8207\u56DE\u7A0B\u7684\u8ECA\u8F1B\u548C\u6642\u9593\u3002</div>
+  <div id="assignBox" style="margin-top:14px"></div>
+  <form id="pickForm"><fieldset id="pickFieldset" disabled style="border:0;padding:0;margin:0;min-width:0">
+    <label>\u9700\u8981\u6A5F\u5834\u63A5\u9001\u55CE\uFF1F</label><select id="needType"><option value="need">\u9700\u8981\u4F86\u56DE\u63A5\u9001</option><option value="none">\u4E0D\u9700\u8981\uFF0C\u81EA\u884C\u524D\u5F80</option></select>
+    <label>\u63A5\u9001\u5730\u5740\uFF08\u51FA\u767C\u8207\u56DE\u7A0B\u540C\u4E00\u500B\u5730\u5740\uFF09</label><input id="address" maxlength="300" placeholder="\u8ACB\u586B\u5B8C\u6574\u5730\u5740\uFF0C\u65B9\u4FBF\u53F8\u6A5F\u627E">
+    <div class="row"><div><label>\u51FA\u767C\u642D\u8ECA\u4EBA\u6578</label><input id="outPeople" type="number" min="1" max="30" value="1"></div>
+    <div><label>\u51FA\u767C\u884C\u674E\u4EF6\u6578</label><input id="outLuggage" type="number" min="0" max="50" value="0"></div></div>
+    <div class="row"><div><label>\u56DE\u7A0B\u642D\u8ECA\u4EBA\u6578</label><input id="backPeople" type="number" min="1" max="30" value="1"></div>
+    <div><label>\u56DE\u7A0B\u884C\u674E\u4EF6\u6578</label><input id="backLuggage" type="number" min="0" max="50" value="0"></div></div>
+    <label>\u7279\u6B8A\u9700\u6C42\uFF08\u53EF\u8907\u9078\uFF09</label>
+    ${["\u5927\u578B\u884C\u674E", "\u8F2A\u6905", "\u5152\u7AE5\u5EA7\u6905", "\u884C\u52D5\u8F03\u6162\uFF0C\u9700\u5354\u52A9"].map((x) => `<label style="font-weight:700"><input type="checkbox" name="special" value="${x}" style="width:24px;height:24px"> ${x}</label>`).join("")}
+    <label>\u5099\u8A3B</label><textarea id="note" maxlength="500" placeholder="\u4F8B\uFF1A\u793E\u5340\u9580\u53E3\u7B49\u5019"></textarea>
+    <p class="muted">\u4F60\u53EA\u586B\u4E00\u500B\u5730\u5740\uFF0C\u4E0D\u7528\u9078\u6642\u9593\u3002\u9818\u968A\u6392\u597D\u5F8C\u6703\u5206\u5225\u79C1\u8A0A\u51FA\u767C\u8207\u56DE\u7A0B\u7684\u7B2C\u5E7E\u8ECA\u3001\u63A5\u9001\u6642\u9593\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u548C\u53F8\u6A5F\u96FB\u8A71\u3002</p>
+    <div id="msg"></div><button class="btn" type="submit" id="pickSubmit">\u5132\u5B58\u4F86\u56DE\u63A5\u9001\u8CC7\u6599</button>
+  </fieldset></form></div>
+  ${liffScript(env)}<script>
+  let regs=[],pickups=[];
+  function currentReg(){return regs.find(r=>String(r.id)===tourSel.value);}
+  function fmtAckTime(v){const d=new Date(v);if(isNaN(d))return '';
+    return new Intl.DateTimeFormat('zh-TW',{timeZone:'Asia/Taipei',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(d);}
+  function legCard(title,p,reg){
+    if(p&&p.status==='assigned'&&p.vehicle){
+      // Confirm button only after the leader has actually notified;
+      // once confirmed it stays as a green done state (also on reopen).
+      const ackHtml=p.acknowledged_at
+        ?'<div class="okbox" style="margin-top:10px;font-size:18px">\u5DF2\u78BA\u8A8D\u6536\u5230\uFF08'+wangEsc(fmtAckTime(p.acknowledged_at))+'\uFF09<br><span style="font-weight:700">\u9818\u968A\u5DF2\u77E5\u9053\u4F60\u6709\u770B\u5230\uFF0C\u51FA\u767C\u7576\u5929\u63D0\u524D 10 \u5206\u9418\u7B49\u5019\u5373\u53EF\u3002</span></div>'
+        :(p.notified_at&&reg
+          ?'<button type="button" class="btn" style="width:100%;margin-top:10px;font-size:20px;padding:16px" onclick="ackPickup('+reg.id+',&quot;'+p.leg+'&quot;,this)">\u6211\u5DF2\u6536\u5230\uFF0C\u78BA\u8A8D\u63A5\u9001</button>'
+           +'<p class="muted">\u6309\u4E0B\u53BB\u5C31\u5B8C\u6210\uFF0C\u4E0D\u7528\u6253\u5B57\u56DE\u8986\u3002</p>'
+          :'<p class="muted">\u9818\u968A\u901A\u77E5\u914D\u8ECA\u79C1\u8A0A\u5F8C\uFF0C\u9019\u88E1\u6703\u51FA\u73FE\u300C\u6211\u5DF2\u6536\u5230\u300D\u78BA\u8A8D\u6309\u9215\u3002</p>');
+      return '<div class="assign"><div class="big">'+title+'\u30FB'+wangEsc(p.vehicle.vehicle_no)+'</div><div style="font-size:24px;font-weight:900">\u63A5\u9001\u6642\u9593 '+wangEsc(p.pickup_time||'')+'</div>'
+      +'<p><span class="badge">\u8ECA\u578B\uFF1A'+wangEsc(p.vehicle.vehicle_type)+'</span></p><p><span class="plate">'+wangEsc(p.vehicle.plate)+'</span></p>'
+      +'<p><b>\u53F8\u6A5F\uFF1A'+wangEsc(p.vehicle.driver_name)+'<br>\u53F8\u6A5F\u96FB\u8A71\uFF1A'+wangEsc(p.vehicle.driver_phone)+'</b></p>'
+      +'<a class="btn green" href="tel:'+p.vehicle.driver_phone.replace(/[^0-9+]/g,'')+'">\u64A5\u6253\u53F8\u6A5F\u96FB\u8A71</a>'
+      +ackHtml
+      +'<p class="muted">\u8ACB\u63D0\u524D 10 \u5206\u9418\u5728\u63A5\u9001\u5730\u5740\u7B49\u5019\uFF0C\u8A8D\u660E\u8ECA\u578B\u548C\u8ECA\u724C\u4E0A\u8ECA\u3002</p></div>';
+    }
+    if(p&&p.status==='not_needed') return '<div class="okbox">'+title+'\uFF1A\u5DF2\u767B\u8A18\u4E0D\u9700\u63A5\u9001\u3002</div>';
+    if(!p&&reg&&reg.pickup_needed===0) return '<div class="okbox">'+title+'\uFF1A\u767B\u8A18\u6642\u5DF2\u9078\u4E0D\u9700\u63A5\u9001\u3002\u5982\u9700\u63A5\u9001\uFF0C\u5728\u4E0B\u65B9\u6539\u9078\u300C\u9700\u8981\u4F86\u56DE\u63A5\u9001\u300D\u4E26\u586B\u5730\u5740\u5373\u53EF\u3002</div>';
+    if(p&&p.need_type==='need'&&!(p.address||'').trim())
+      return '<div class="warnbox">'+title+'\uFF1A\u4F60\u5DF2\u767B\u8A18\u9700\u8981\u63A5\u9001\uFF0C\u4F46<b>\u5730\u5740\u5F85\u88DC</b>\u3002\u8ACB\u5728\u4E0B\u65B9\u586B\u63A5\u9001\u5730\u5740\u4E26\u5132\u5B58\uFF0C\u9818\u968A\u624D\u80FD\u6392\u8ECA\u3002</div>';
+    if(!p&&reg&&reg.pickup_needed===1)
+      return '<div class="warnbox">'+title+'\uFF1A\u4F60\u5DF2\u767B\u8A18\u9700\u8981\u63A5\u9001\uFF0C\u4F46<b>\u5730\u5740\u5F85\u88DC</b>\u3002\u8ACB\u5728\u4E0B\u65B9\u586B\u63A5\u9001\u5730\u5740\u4E26\u5132\u5B58\uFF0C\u9818\u968A\u624D\u80FD\u6392\u8ECA\u3002</div>';
+    return '<div class="warnbox">'+title+'\uFF1A\u9818\u968A\u6392\u8ECA\u4E2D\u3002\u6392\u597D\u5F8C\u6703\u79C1\u8A0A\u901A\u77E5\u3002</div>';
+  }
+  function renderPickup(){
+    const reg=currentReg();
+    const pOut=pickups.find(x=>x.registration_id===reg?.id&&x.leg==='out');
+    const pBack=pickups.find(x=>x.registration_id===reg?.id&&x.leg==='back');
+    const p=pOut||pBack;
+    needType.value=p?.need_type||(reg&&reg.pickup_needed===0?'none':'need');address.value=p?.address||'';
+    outPeople.value=pOut?.people||reg?.people||1;outLuggage.value=pOut?.luggage||0;
+    backPeople.value=pBack?.people||reg?.people||1;backLuggage.value=pBack?.luggage||0;
+    note.value=p?.note||'';
+    document.querySelectorAll('input[name=special]').forEach(c=>c.checked=(p?.special||[]).includes(c.value));
+    assignBox.innerHTML=legCard('\u51FA\u767C\u63A5\u9001',pOut,reg)+legCard('\u56DE\u7A0B\u63A5\u9001',pBack,reg);
+  }
+  wangEnsureSession().then(async me=>{
+    if(!me){who.textContent='\u5C1A\u672A\u5B8C\u6210 LINE \u8EAB\u5206\u9A57\u8B49\uFF0C\u8ACB\u5F9E LINE \u5716\u6587\u9078\u55AE\u958B\u555F\u6B64\u9801\u3002';pickForm.style.display='none';return;}
+    who.textContent='LINE\uFF1A'+me.displayName;
+    const data=await wangApi('GET','/api/my/pickups');regs=data.registrations;pickups=data.pickups;
+    if(!regs.length){who.innerHTML='<div class="err">\u5C1A\u672A\u627E\u5230\u4F60\u7684\u767B\u8A18\u8CC7\u6599\u3002\u8ACB\u5148\u5B8C\u6210\u610F\u9858\u767B\u8A18\uFF0C\u6216\u56DE LINE \u806F\u7D61\u9818\u968A\u3002</div>';pickForm.style.display='none';tourSel.style.display='none';return;}
+    tourSel.innerHTML=regs.map(r=>'<option value="'+r.id+'">'+wangEsc(r.tour_title)+'\uFF08\u672C\u540D\uFF1A'+wangEsc(r.real_name)+'\uFF09</option>').join('');
+    renderPickup();
+    tourSel.disabled=false;document.getElementById('pickFieldset').disabled=false;
+  }).catch(e=>{who.innerHTML='<div class="err">'+wangEsc(e.message)+'</div>';});
+  tourSel.onchange=renderPickup;
+  window.ackPickup=async(regId,leg,btn)=>{
+    if(btn.disabled)return;
+    btn.disabled=true;btn.textContent='\u78BA\u8A8D\u4E2D\u2026';
+    try{
+      const r=await wangApi('POST','/api/my/pickups/'+regId+'/ack',{leg});
+      const p=pickups.find(x=>x.registration_id===regId&&x.leg===leg);
+      if(p)p.acknowledged_at=r.acknowledged_at;
+      renderPickup();
+      msg.innerHTML='<div class="okbox">\u5DF2\u78BA\u8A8D\u6536\u5230\uFF0C\u9818\u968A\u5F8C\u53F0\u5DF2\u986F\u793A\u4F60\u78BA\u8A8D\u5B8C\u6210\u3002</div>';
+    }catch(err){
+      btn.disabled=false;btn.textContent='\u6211\u5DF2\u6536\u5230\uFF0C\u78BA\u8A8D\u63A5\u9001';
+      msg.innerHTML='<div class="err">'+wangEsc(err.message)+'</div>';
+    }
+  };
+  pickForm.onsubmit=async e=>{e.preventDefault();msg.innerHTML='';const submitBtn=document.getElementById('pickSubmit');
+    if(submitBtn.disabled)return;
+    submitBtn.disabled=true;submitBtn.textContent='\u5132\u5B58\u4E2D\u2026';
+    try{
+    const reg=currentReg();
+    if(!reg)throw new Error('\u767B\u8A18\u8CC7\u6599\u5C1A\u672A\u8F09\u5165\u5B8C\u6210\uFF0C\u8ACB\u7A0D\u5019\u518D\u8A66\uFF0C\u6216\u91CD\u65B0\u6574\u7406\u9801\u9762\u3002');
+    const body={need_type:needType.value,address:address.value,
+      out_people:Number(outPeople.value),out_luggage:Number(outLuggage.value),
+      back_people:Number(backPeople.value),back_luggage:Number(backLuggage.value),
+      special:[...document.querySelectorAll('input[name=special]:checked')].map(x=>x.value),note:note.value};
+    const r=await wangApi('PUT','/api/my/pickups/'+reg.id+'/both',body);
+      pickups=pickups.filter(x=>x.registration_id!==reg.id).concat(r.pickups);
+      reg.pickup_needed=body.need_type==='need'?1:0;
+      renderPickup();msg.innerHTML='<div class="okbox">\u5DF2\u5132\u5B58\u4F86\u56DE\u63A5\u9001\u8CC7\u6599\u3002\u5730\u5740\u6709\u66F4\u6539\u6642\uFF0C\u51FA\u767C\u8207\u56DE\u7A0B\u6703\u4E00\u8D77\u56DE\u5F85\u6392\u8ECA\uFF0C\u9818\u968A\u91CD\u65B0\u6392\u597D\u5F8C\u518D\u901A\u77E5\u3002</div>';}
+    catch(err){msg.innerHTML='<div class="err">'+wangEsc(err.message)+'</div>';}
+    finally{submitBtn.disabled=false;submitBtn.textContent='\u5132\u5B58\u4F86\u56DE\u63A5\u9001\u8CC7\u6599';}};
+  </script>`);
+}
+function adminLoginPage(error = "") {
+  return layout("\u7BA1\u7406\u5F8C\u53F0\u767B\u5165", `<div class="card"><h2>\u7236\u5B50\u5206\u958B\u5E33\u865F\u767B\u5165</h2>
+  ${error ? `<div class="err">${esc(error)}</div>` : ""}
+  <form method="post" action="/admin/login"><label>Email</label><input name="email" type="email" required autocomplete="username">
+  <label>\u5BC6\u78BC</label><input name="password" type="password" required autocomplete="current-password">
+  <button class="btn" type="submit">\u767B\u5165\u5F8C\u53F0</button></form>
+  <p class="muted">\u7238\u7238\u8207\u4F7F\u7528\u8005\u4F7F\u7528\u4E0D\u540C\u5E33\u865F\uFF1B\u7CFB\u7D71\u91D1\u9470\u3001\u6B0A\u9650\u8207\u6C38\u4E45\u522A\u9664\u53EA\u7559\u4F7F\u7528\u8005\u3002</p></div>`);
+}
+
+// src/version.js
+var APP_VERSION = "0.3.9";
+
+// src/admin-html.js
+function adminPage(session, opts = {}) {
+  const updCfg = opts.updateConfigured || {};
+  const updReady = !!(updCfg.apiToken && updCfg.accountId && updCfg.databaseId);
+  const body = `
+  <div class="card"><div class="row"><div><div class="big">\u7BA1\u7406\u5F8C\u53F0</div>
+  <div class="muted">${esc(session.display_name)}\uFF08${session.role === "owner" ? "\u4F7F\u7528\u8005 owner" : "\u7238\u7238"}\uFF09\u30FB\u624B\u6A5F\u5927\u5B57\u64CD\u4F5C\uFF0C\u96FB\u8166\u5BEC\u7248\u8868\u683C<br><span class="badge">\u5F8C\u53F0\u7248\u672C v${APP_VERSION}</span></div></div>
+  <form method="post" action="/admin/logout" style="flex:0 0 auto"><input type="hidden" name="_csrf" value="${esc(session.csrf_token)}"><button class="btn alt small">\u767B\u51FA</button></form></div>
+  <div id="usage" class="warnbox" style="margin-top:12px">\u7528\u91CF\u8F09\u5165\u4E2D\u2026</div>
+  ${session.role === "owner" ? `<details class="card" style="margin:12px 0 0"><summary>\u7CFB\u7D71\u66F4\u65B0\uFF08\u4E00\u9375\u7DDA\u4E0A\u66F4\u65B0\uFF09\u30FB\u76EE\u524D v${APP_VERSION}</summary>
+  <div class="muted">\u76EE\u524D\u7248\u672C v${APP_VERSION}\u3002\u66F4\u65B0\u5305\u7D93\u904E\u7C3D\u7AE0\u9A57\u8B49\u624D\u6703\u5B89\u88DD\uFF1B\u66F4\u65B0\u4E2D\u5F8C\u53F0\u77ED\u66AB\u4E0D\u53EF\u7528\uFF0C\u5BA2\u4EBA\u540D\u55AE\u3001\u5BC6\u78BC\u8207\u8A2D\u5B9A\u90FD\u4E0D\u53D7\u5F71\u97FF\uFF0C\u5931\u6557\u6703\u4FDD\u7559\u820A\u7248\u3002</div>
+  ${updReady ? "" : '<div class="warnbox" style="margin-top:10px">\u7DDA\u4E0A\u66F4\u65B0\u5C1A\u672A\u8A2D\u5B9A\u5B8C\u6210\uFF1A\u9700\u8981 CF_API_TOKEN\uFF08Cloudflare secret\uFF09\u8207 CF_ACCOUNT_ID\uFF0C\u8ACB\u4F9D README\u300C\u4E00\u9375\u7DDA\u4E0A\u66F4\u65B0\u300D\u4E00\u6B21\u6027\u8A2D\u5B9A\uFF0C\u8A2D\u5B9A\u524D\u6309\u6AA2\u67E5\u66F4\u65B0\u53EA\u6703\u986F\u793A\u7248\u672C\u3001\u4E0D\u6703\u771F\u7684\u66F4\u65B0\u3002</div>'}
+  <div id="updateResult" class="muted" style="margin-top:10px">\u5C1A\u672A\u6AA2\u67E5\u66F4\u65B0\u3002</div>
+  <button class="btn gold" id="updateCheck" type="button">\u6AA2\u67E5\u66F4\u65B0</button>
+  <button class="btn green" id="updateApply" type="button" style="display:none">\u7ACB\u5373\u66F4\u65B0</button></details>` : ""}
+  <details class="card" style="margin:12px 0 0"><summary>\u624B\u6A5F\u901A\u77E5\uFF08PWA \u63A8\u64AD\uFF0C\u4E0D\u6263 LINE \u984D\u5EA6\uFF09\u30FB<span id="pushSummary">\u6AA2\u67E5\u4E2D\u2026</span></summary>
+  <div id="pushStatus" class="muted">\u6AA2\u67E5\u901A\u77E5\u72C0\u614B\u4E2D\u2026</div><div id="pushMsg"></div>
+  <label style="font-weight:700"><input type="checkbox" class="pushEvent" value="registration" checked style="width:24px;height:24px"> \u65B0\u767B\u8A18</label>
+  <label style="font-weight:700"><input type="checkbox" class="pushEvent" value="pickup" checked style="width:24px;height:24px"> \u63A5\u9001\u586B\u5BEB\uFF0F\u6539\u5730\u5740\uFF0F\u5BA2\u4EBA\u78BA\u8A8D\u914D\u8ECA</label>
+  <label style="font-weight:700"><input type="checkbox" class="pushEvent" value="contact" checked style="width:24px;height:24px"> \u5BA2\u4EBA\u9EDE\u806F\u7D61\u9818\u968A</label>
+  <button class="btn gold" id="pushEnable" type="button">\u958B\u555F\u9019\u53F0\u88DD\u7F6E\u901A\u77E5</button>
+  <button class="btn alt" id="pushTest" type="button">\u50B3\u6E2C\u8A66\u901A\u77E5</button>
+  <button class="btn alt" id="pushDisable" type="button">\u95DC\u9589\u9019\u53F0\u88DD\u7F6E\u901A\u77E5</button>
+  <p class="muted">\u624B\u6A5F\u5148\u628A\u5F8C\u53F0\u52A0\u5165\u4E3B\u756B\u9762\uFF0C\u518D\u6309\u958B\u555F\u901A\u77E5\u3002\u901A\u77E5\u53EA\u986F\u793A\u59D3\u540D\u8207\u5718\u540D\uFF0C\u4E0D\u986F\u793A\u5BA2\u4EBA\u624B\u6A5F\u6216\u5730\u5740\u3002</p></details></div>
+  <nav class="nav" id="tabs">
+    <button data-tab="tours">\u5718\u5225</button><button data-tab="regs">\u767B\u8A18\u540D\u55AE</button><button data-tab="send">\u767C\u5718\u8CBB\uFF0F\u901A\u77E5</button>
+    <button data-tab="pickup">\u6A5F\u5834\u63A5\u9001\u6392\u8ECA</button><button data-tab="drivers">\u5E38\u7528\u53F8\u6A5F</button><button data-tab="fields">\u8868\u55AE\u6B04\u4F4D</button><button data-tab="export">\u532F\u51FA\u5099\u4EFD</button>
+    <button id="refreshData" type="button">\u21BB \u91CD\u65B0\u6574\u7406\u8CC7\u6599</button>
+  </nav>
+  <div id="msg"></div><section id="panel">\u8F09\u5165\u4E2D\u2026</section>
+  <div id="editModal" style="display:none;position:fixed;inset:0;z-index:90;background:rgba(30,10,10,.55);overflow-y:auto;padding:14px">
+    <div style="max-width:760px;margin:0 auto">
+      <button class="btn alt" id="editModalClose" type="button" style="margin-bottom:10px">\u2715 \u95DC\u9589\uFF08\u4E0D\u5132\u5B58\uFF09</button>
+      <div id="editModalBody"></div>
+    </div>
+  </div>
+  <script>
+  const CSRF=${JSON.stringify(session.csrf_token)}; let D=null,pickupTourId='',pickupLeg='out',tab=(location.hash||'').slice(1)||'tours'; if(!['tours','regs','send','pickup','drivers','fields','export'].includes(tab))tab='tours';
+  const $=id=>document.getElementById(id);
+  const e=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  async function api(method,url,body){const r=await fetch(url,{method,headers:{'content-type':'application/json','x-csrf-token':CSRF},body:body?JSON.stringify(body):undefined});
+    const d=await r.json().catch(()=>({}));if(r.status===401){location.href='/admin/login';throw new Error('\u767B\u5165\u5DF2\u904E\u671F\uFF0C\u8ACB\u91CD\u65B0\u767B\u5165');}
+    if(!r.ok){const err=new Error(d.message||('\u8ACB\u6C42\u5931\u6557 '+r.status));err.status=r.status;err.code=d.code||'';err.data=d;throw err;}return d;}
+  function fmtTime(v){if(!v)return '';const d=new Date(v);if(isNaN(d))return String(v);
+    const parts=new Intl.DateTimeFormat('zh-TW',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(d);
+    const g=t=>(parts.find(x=>x.type===t)||{}).value||'';
+    return g('year')+'/'+g('month')+'/'+g('day')+' '+g('hour')+':'+g('minute');}
+  function busy(btn,label){if(!btn||btn.disabled)return null;const old=btn.textContent;btn.disabled=true;btn.textContent=label||'\u5132\u5B58\u4E2D\u2026';
+    return ()=>{btn.disabled=false;btn.textContent=old;};}
+  function newKey(){try{return crypto.randomUUID();}catch(_){return 'k-'+Date.now()+'-'+Math.random().toString(16).slice(2);}}
+  function deviceId(){try{let id=localStorage.getItem('wang-device-id');if(!id){id=newKey();localStorage.setItem('wang-device-id',id);}return id;}catch(_){return newKey();}}
+  function initCounters(){document.querySelectorAll('[data-counter]').forEach(el=>{const t=document.getElementById(el.dataset.counter);
+    if(t)el.textContent=(t.value||'').length+' / '+el.dataset.max+' \u5B57';});}
+  document.addEventListener('input',ev=>{const id=ev.target&&ev.target.id;if(!id)return;
+    document.querySelectorAll('[data-counter="'+id+'"]').forEach(el=>{el.textContent=(ev.target.value||'').length+' / '+el.dataset.max+' \u5B57';});});
+  let msgTimer=null;function showMsg(t,ok=true){msg.innerHTML='<div style="position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:99;max-width:min(92vw,560px);box-shadow:0 8px 28px rgba(0,0,0,.28)" class="'+(ok?'okbox':'err')+'">'+e(t)+'</div>';clearTimeout(msgTimer);msgTimer=setTimeout(()=>{msg.innerHTML='';},ok?4500:8000);}
+  let modalHome=null,modalOnClose=null,editingVehicleId=null,regTourFilter='',sendPreviewKey='',sendPreviewWarnings=[],sendIdempotencyKey='',sendKeyFor='',pickPreviewKey='',modalSnapshot='';
+  function modalState(card){return [...card.querySelectorAll('input,select,textarea')].map(el=>(el.type==='checkbox'||el.type==='radio')?(el.checked?'1':'0'):el.value).join('');}
+  function openEditModal(card){const home=document.createElement('div');card.parentNode.insertBefore(home,card);modalHome={card,home};
+    editModalBody.appendChild(card);editModal.style.display='block';editModal.scrollTop=0;document.body.style.overflow='hidden';
+    modalSnapshot=modalState(card);initCounters();}
+  function closeEditModal(runCallback=true,force=false){
+    if(modalHome&&!force&&modalState(modalHome.card)!==modalSnapshot){
+      if(!confirm('\u5C1A\u672A\u5132\u5B58\uFF0C\u78BA\u5B9A\u96E2\u958B\uFF1F\u672A\u5132\u5B58\u7684\u4FEE\u6539\u6703\u4E0D\u898B\u3002'))return false;
+    }
+    if(modalHome&&modalHome.home.parentNode)modalHome.home.parentNode.insertBefore(modalHome.card,modalHome.home);
+    if(modalHome&&modalHome.home.parentNode)modalHome.home.remove();modalHome=null;modalSnapshot='';editModal.style.display='none';document.body.style.overflow='';
+    const cb=modalOnClose;modalOnClose=null;if(runCallback&&cb)cb();return true;}
+  async function load(keepScroll=false){const y=keepScroll?window.scrollY:null;
+    try{D=await api('GET','/api/admin/bootstrap');}
+    catch(err){
+      document.querySelectorAll('#tabs button[data-tab]').forEach(b=>b.disabled=true);
+      panel.innerHTML='<div class="err">\u5F8C\u53F0\u8CC7\u6599\u8F09\u5165\u5931\u6557\uFF1A'+e(err.message)+'</div><p><button class="btn gold" type="button" onclick="location.reload()">\u91CD\u65B0\u8F09\u5165\u5F8C\u53F0</button></p>';
+      throw err;
+    }
+    document.querySelectorAll('#tabs button[data-tab]').forEach(b=>b.disabled=false);
+    renderUsage();render();if(y!==null)requestAnimationFrame(()=>window.scrollTo(0,y));}
+  function renderUsage(){const u=D.usage;
+    usage.innerHTML='<b>\u7528\u91CF\u63D0\u9192</b><br>LINE \u672C\u6708\u5DF2\u8A18\u9304\u9001\u51FA '+u.lineSentThisMonth+' \u5247\uFF0C\u514D\u8CBB\u984D\u5EA6\u4EE5 '+u.lineMonthlyFreeQuota+' \u5247\u4F30\u7B97\uFF0C\u5269\u7D04 '+u.lineRemainingEstimate+' \u5247\uFF08\u6B63\u5F0F\u984D\u5EA6\u4EE5 LINE \u5F8C\u53F0\u70BA\u6E96\uFF09\u3002<br>'
+    +'Cloudflare \u5E33\u6236\u7528\u91CF\uFF1A'+(u.cloudflare.connected?e(u.cloudflare.todayRequests)+' / 100,000':'\u5C1A\u672A\u4E32\u63A5 Cloudflare \u7528\u91CF API\uFF0C\u7121\u6CD5\u81EA\u52D5\u986F\u793A\uFF1B50,000 \u63D0\u9192\u300180,000 \u6E96\u5099\u642C flight-proxy\u3002');}
+  const TAB_KEYS=['tours','regs','send','pickup','drivers','fields','export'];
+  function syncTabs(){document.querySelectorAll('#tabs button[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+    if(location.hash!=='#'+tab)history.replaceState(null,'','#'+tab);}
+  function switchTab(next){if(!TAB_KEYS.includes(next)||next===tab){syncTabs();return;}
+    if(modalHome&&!closeEditModal()){syncTabs();return;}
+    tab=next;syncTabs();if(D)render();}
+  document.querySelectorAll('#tabs button[data-tab]').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+  window.addEventListener('hashchange',()=>{const h=(location.hash||'').slice(1);if(h&&h!==tab)switchTab(h);});
+  document.getElementById('refreshData').onclick=async ev=>{const done=busy(ev.target,'\u91CD\u65B0\u6574\u7406\u4E2D\u2026');if(!done)return;
+    try{await load(true);showMsg('\u8CC7\u6599\u5DF2\u91CD\u65B0\u6574\u7406');}catch(_){}finally{done();}};
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState!=='visible'||!D||modalHome)return;
+    const ae=document.activeElement;
+    if(ae&&['INPUT','TEXTAREA','SELECT'].includes(ae.tagName))return;
+    if(tab==='regs')load(true).catch(()=>{});
+  });
+  editModalClose.onclick=()=>closeEditModal();
+  editModal.addEventListener('click',ev=>{if(ev.target===editModal)closeEditModal();});
+  const ZH_STATUS={draft:'\u8349\u7A3F',published:'\u5DF2\u767C\u5E03',closed:'\u5DF2\u95DC\u9589',archived:'\u5DF2\u5C01\u5B58',pending:'\u5F85\u6392\u8ECA',assigned:'\u5DF2\u6392\u8ECA',not_needed:'\u4E0D\u9700\u8981\u63A5\u9001',completed:'\u5DF2\u5B8C\u6210',partial:'\u90E8\u5206\u5931\u6557',failed:'\u5931\u6557',sent:'\u5DF2\u9001\u51FA',sending:'\u767C\u9001\u4E2D',tour_notice:'\u5718\u8CBB\uFF0F\u5718\u5225\u901A\u77E5',announcement:'\u65B0\u5718\u9810\u544A',pickup_notice:'\u63A5\u9001\u901A\u77E5'};
+  const zh=v=>ZH_STATUS[v]||v;
+  function tourOptions(selected='',openOnly=false){return D.tours.filter(t=>!openOnly||t.registration_open).map(t=>'<option value="'+t.id+'" '+(String(selected)===String(t.id)?'selected':'')+'>'+e(t.title)+'\uFF08'+e(zh(t.status))+'\uFF09</option>').join('');}
+  function render(){if(!D){panel.innerHTML='<div class="card muted">\u8CC7\u6599\u8F09\u5165\u4E2D\u2026</div>';return;}
+    syncTabs();
+    ({tours:renderTours,regs:renderRegs,send:renderSend,pickup:renderPickup,drivers:renderDrivers,fields:renderFields,export:renderExport}[tab]||renderTours)();
+    initCounters();}
+
+  function renderTours(){
+    panel.innerHTML='<div class="card" id="tourFormCard"><h2>\u65B0\u589E\uFF0F\u7DE8\u8F2F\u5718\u5225</h2><input type="hidden" id="tourId">'
+    +'<label>\u5718\u540D</label><input id="tourTitle" maxlength="120" placeholder="\u4F8B\uFF1A\u5357\u7586 12 \u65E5">'
+    +'<div class="row"><div><label>\u76EE\u7684\u5730</label><input id="tourDest" maxlength="120"></div><div><label>\u72C0\u614B</label><select id="tourStatusSelect"><option value="draft">\u8349\u7A3F</option><option value="published">\u767C\u5E03</option><option value="closed">\u95DC\u9589</option><option value="archived">\u5C01\u5B58</option></select></div></div>'
+    +'<div class="row"><div><label>\u51FA\u767C\u65E5\u671F</label><input id="tourDep" type="date"></div><div><label>\u56DE\u7A0B\u65E5\u671F</label><input id="tourRet" type="date"></div></div><p class="muted">\u767C\u5E03\u6216\u958B\u653E\u767B\u8A18\u5FC5\u9808\u586B\u51FA\u767C\u8207\u56DE\u7A0B\u65E5\u671F\uFF1B\u6C92\u586B\u65E5\u671F\u53EA\u80FD\u5B58\u8349\u7A3F\uFF0C\u5BA2\u4EBA\u770B\u4E0D\u5230\u3001\u4E5F\u4E0D\u80FD\u767B\u8A18\u3002</p>'
+    +'<label>\u7C21\u4ECB\uFF08\u4E0D\u653E\u5718\u8CBB\uFF09</label><textarea id="tourSummary" maxlength="2000"></textarea><div class="muted" data-counter="tourSummary" data-max="2000"></div>'
+    +'<label>\u884C\u7A0B\u8AAA\u660E</label><textarea id="tourItin" maxlength="8000"></textarea><div class="muted" data-counter="tourItin" data-max="8000"></div>'
+    +'<label>\u5B8C\u6574\u884C\u7A0B\u4ECB\u7D39\u9023\u7D50\uFF08\u9078\u586B\uFF09</label><input id="tourItinUrl" type="url" inputmode="url" maxlength="2000" placeholder="\u8CBC Google Drive PDF\u3001\u884C\u7A0B\u7DB2\u9801\u7B49 https:// \u9023\u7D50"><p class="muted">\u5BA2\u4EBA\u6700\u65B0\u884C\u7A0B\u9801\u6703\u51FA\u73FE\u300C\u67E5\u770B\u5B8C\u6574\u884C\u7A0B\u4ECB\u7D39\u300D\u6309\u9215\u3002\u9023\u7D50\u88E1\u82E5\u6709\u5718\u8CBB\uFF0C\u5BA2\u4EBA\u9EDE\u958B\u5C31\u770B\u5F97\u5230\uFF0C\u8ACB\u7528\u4E0D\u542B\u50F9\u683C\u7684\u7248\u672C\u3002</p>'
+    +'<label>\u6CE8\u610F\u4E8B\u9805</label><textarea id="tourNotes" maxlength="4000"></textarea><div class="muted" data-counter="tourNotes" data-max="4000"></div>'
+    +'<label><input id="tourOpen" type="checkbox" style="width:24px;height:24px"> \u958B\u653E\u767B\u8A18</label>'
+    +'<button class="btn" id="saveTour">\u5132\u5B58\u5718\u5225</button> <button class="btn alt" id="clearTour">\u6E05\u7A7A\u91CD\u586B</button></div>'
+    +'<div class="tablewrap"><table><thead><tr><th>\u5718\u5225</th><th>\u65E5\u671F</th><th>\u72C0\u614B</th><th>\u767B\u8A18</th><th>\u64CD\u4F5C</th></tr></thead><tbody>'
+    +D.tours.map(t=>'<tr><td><b>'+e(t.title)+'</b><div class="muted">'+e(t.destination)+'</div></td><td>'+e(t.departure_date||'')+'<br>'+e(t.return_date||'')+'</td>'
+      +'<td><span class="badge '+(t.status==='published'?'ok':'')+'">'+e(zh(t.status))+'</span><div class="muted">'+(t.registration_open?'\u958B\u653E\u767B\u8A18':'\u672A\u958B\u653E')+'</div>'+((!t.departure_date||!t.return_date)?'<div class="badge red">\u65E5\u671F\u672A\u586B\uFF1A\u5BA2\u4EBA\u770B\u4E0D\u5230\u3001\u4E0D\u80FD\u767B\u8A18</div>':'')+'</td>'
+      +'<td>'+t.registration_count+' \u7D44</td><td><button class="btn small alt" onclick="editTour('+t.id+')">\u7DE8\u8F2F</button> '
+      +'<button class="btn small gold" onclick="copyTour('+t.id+',this)">\u8907\u88FD</button> '
+      +(t.status==='archived'?'<button class="btn small green" onclick="setTourStatus('+t.id+',\\'draft\\',this)">\u9084\u539F</button>':'<button class="btn small" onclick="setTourStatus('+t.id+',\\'archived\\',this)">\u5C01\u5B58</button>')
+      +'</td></tr>').join('')+'</tbody></table></div><p class="muted">\u5C01\u5B58\u4E0D\u662F\u522A\u9664\uFF0C\u540D\u55AE\u3001\u8A02\u91D1\u8207\u63A5\u9001\u8CC7\u6599\u4FDD\u7559\uFF0C\u53EF\u9084\u539F\u3002\u6539\u5718\u540D\u4E0D\u5F71\u97FF\u5DF2\u767B\u8A18\u5BA2\u4EBA\u3002</p>';
+    saveTour.onclick=async()=>{const done=busy(saveTour);if(!done)return;
+      try{const body={title:tourTitle.value,destination:tourDest.value,status:tourStatusSelect.value,departure_date:tourDep.value,return_date:tourRet.value,
+      summary:tourSummary.value,itinerary:tourItin.value,itinerary_url:tourItinUrl.value.trim(),notes:tourNotes.value,registration_open:tourOpen.checked};
+      if(tourId.value)await api('PUT','/api/admin/tours/'+tourId.value,body);else await api('POST','/api/admin/tours',body);
+      closeEditModal(true,true);showMsg('\u5718\u5225\u5DF2\u5132\u5B58');await load(true);}catch(err){showMsg(err.message,false);}finally{done();}};
+    clearTour.onclick=()=>{if(modalHome){if(!closeEditModal())return;}renderTours();initCounters();};
+  }
+  window.editTour=id=>{const t=D.tours.find(x=>x.id===id);tourId.value=t.id;tourTitle.value=t.title;tourDest.value=t.destination;tourStatusSelect.value=t.status;
+    tourDep.value=t.departure_date||'';tourRet.value=t.return_date||'';tourSummary.value=t.summary;tourItin.value=t.itinerary;tourItinUrl.value=t.itinerary_url||'';tourNotes.value=t.notes;tourOpen.checked=!!t.registration_open;openEditModal(tourFormCard);};
+  window.copyTour=async(id,btn)=>{const done=busy(btn,'\u8907\u88FD\u4E2D\u2026');if(!done)return;
+    try{await api('POST','/api/admin/tours/'+id+'/copy',{});showMsg('\u5DF2\u8907\u88FD\u70BA\u8349\u7A3F\uFF0C\u8ACB\u6539\u65E5\u671F\u5F8C\u518D\u767C\u5E03');await load(true);}catch(err){showMsg(err.message,false);}finally{done();}};
+  window.setTourStatus=async(id,status,btn)=>{const t=D.tours.find(x=>x.id===id);
+    if(status==='archived'&&!confirm('\u5C01\u5B58\u300C'+(t?t.title:'')+'\u300D\u5F8C\u5BA2\u4EBA\u770B\u4E0D\u5230\u6B64\u5718\uFF0C\u4F46\u8CC7\u6599\u4FDD\u7559\u53EF\u9084\u539F\u3002\u78BA\u5B9A\u5C01\u5B58\uFF1F'))return;
+    const done=busy(btn,'\u8655\u7406\u4E2D\u2026');if(!done)return;
+    try{await api('POST','/api/admin/tours/'+id+'/status',{status});showMsg('\u5718\u5225\u72C0\u614B\u5DF2\u66F4\u65B0');await load(true);}catch(err){showMsg(err.message,false);}finally{done();}};
+
+  function docBadge(name,a,status,expiry){a=a||{};const cls=a.level==='ok'?'badge ok':a.level==='bad'?'badge red':'badge';
+    return '<div><b>'+name+'</b> <span class="'+cls+'">'+e(a.label||status||'\u672A\u586B')+'</span> <span class="muted">'+e(expiry?('\u6548\u671F '+expiry):'\u672A\u586B\u6548\u671F')+'</span></div>'+(a.warning?'<div class="muted">'+e(a.warning)+'</div>':'');}
+  function regDetails(r){
+    const parts=[];
+    let dietary=[];try{dietary=JSON.parse(r.dietary_json||'[]');}catch(_){}
+    if(dietary.length)parts.push('\u98F2\u98DF\uFF1A'+dietary.join('\u3001'));
+    if(r.note)parts.push('\u5099\u8A3B\uFF1A'+r.note);
+    let custom={};try{custom=JSON.parse(r.custom_answers_json||'{}');}catch(_){}
+    for(const [k,v] of Object.entries(custom)){
+      const f=D.formFields.find(x=>x.field_key===k);
+      parts.push((f?f.label:k)+'\uFF1A'+(Array.isArray(v)?v.join('\u3001'):v));
+    }
+    return parts.length?parts.map(x=>'<div>'+e(x)+'</div>').join(''):'<span class="muted">\u2014</span>';
+  }
+  const DOC_OPTS=['\u6548\u671F\u6B63\u5E38','\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708','\u5DF2\u904E\u671F','\u5C1A\u672A\u8FA6\u8B49','\u4E0D\u78BA\u5B9A'];
+  function docSelect(id,value){
+    return '<select id="'+id+'"><option value="">\u672A\u586B</option>'
+      +DOC_OPTS.map(o=>'<option value="'+o+'"'+(value===o?' selected':'')+'>'+o+'</option>').join('')+'</select>';
+  }
+  function companionBadge(c){
+    const cls=a=>a&&a.level==='ok'?'badge ok':a&&a.level==='bad'?'badge red':'badge';
+    return '<div style="margin-top:6px"><b>'+e(c.name)+'</b>'
+      +'<div class="muted">\u8B77\u7167 <span class="'+cls(c.passport_assessment)+'">'+e(c.passport_assessment?c.passport_assessment.label:(c.passport_status||'\u672A\u586B'))+'</span> '
+      +e(c.passport_expiry||'')+(c.passport_number?'\u30FB\u865F\u78BC\u5DF2\u586B':'\u30FB\u865F\u78BC\u672A\u586B')+'</div>'
+      +'<div class="muted">\u53F0\u80DE\u8B49 <span class="'+cls(c.taiwan_permit_assessment)+'">'+e(c.taiwan_permit_assessment?c.taiwan_permit_assessment.label:(c.taiwan_permit_status||'\u672A\u586B'))+'</span> '
+      +e(c.taiwan_permit_expiry||'')+(c.taiwan_permit_number?'\u30FB\u865F\u78BC\u5DF2\u586B':'\u30FB\u865F\u78BC\u672A\u586B')+'</div></div>';
+  }
+  let regEditMode='edit',regEditId=null;
+  function regCompanionHtml(i,c){
+    c=c||{};
+    return '<div class="card" data-reg-companion="'+i+'" style="margin:10px 0"><div style="font-size:18px;font-weight:900">\u540C\u884C\u8005 '+(i+1)+'</div>'
+      +'<label>\u59D3\u540D *</label><input class="rc-name" maxlength="80" value="'+e(c.name||'')+'">'
+      +'<div class="row"><div><label>\u8B77\u7167\u72C0\u614B\uFF08\u9078\u586B\uFF09</label>'+docSelect('rc-passport-status-'+i,c.passport_status)+'</div>'
+      +'<div><label>\u8B77\u7167\u6548\u671F\uFF08\u9078\u586B\uFF09</label><input type="date" class="rc-passport-expiry" value="'+e(c.passport_expiry||'')+'"></div></div>'
+      +'<label>\u8B77\u7167\u865F\u78BC</label><input class="rc-passport-number" maxlength="30" value="'+e(c.passport_number||'')+'" placeholder="\u82F1\u6578\u5B57\u6216\u9023\u5B57\u865F">'
+      +'<div class="row"><div><label>\u53F0\u80DE\u8B49\u72C0\u614B\uFF08\u9078\u586B\uFF09</label>'+docSelect('rc-permit-status-'+i,c.taiwan_permit_status)+'</div>'
+      +'<div><label>\u53F0\u80DE\u8B49\u6548\u671F\uFF08\u9078\u586B\uFF09</label><input type="date" class="rc-permit-expiry" value="'+e(c.taiwan_permit_expiry||'')+'"></div></div>'
+      +'<label>\u53F0\u80DE\u8B49\u865F\u78BC</label><input class="rc-permit-number" maxlength="30" value="'+e(c.taiwan_permit_number||'')+'" placeholder="\u82F1\u6578\u5B57\u6216\u9023\u5B57\u865F">'
+      +'</div>';
+  }
+  function collectRegCompanions(){
+    return [...document.querySelectorAll('#regCompanionsBox [data-reg-companion]')].map(block=>{
+      const i=block.dataset.regCompanion;
+      return {name:block.querySelector('.rc-name').value.trim(),
+        passport_status:document.getElementById('rc-passport-status-'+i).value,
+        passport_expiry:block.querySelector('.rc-passport-expiry').value,
+        passport_number:block.querySelector('.rc-passport-number').value.trim(),
+        taiwan_permit_status:document.getElementById('rc-permit-status-'+i).value,
+        taiwan_permit_expiry:block.querySelector('.rc-permit-expiry').value,
+        taiwan_permit_number:block.querySelector('.rc-permit-number').value.trim()};
+    });
+  }
+  function renderRegCompanions(values){
+    const box=document.getElementById('regCompanionsBox');if(!box)return;
+    const current=values||collectRegCompanions();
+    const peopleEl=document.getElementById('regPeople');
+    const n=Math.min(20,Math.max(1,parseInt(peopleEl?peopleEl.value:'1',10)||1));
+    const need=n-1;
+    box.innerHTML=need?'<div class="warnbox">\u53C3\u52A0 '+n+' \u4EBA\uFF0C\u8ACB\u586B '+need+' \u4F4D\u540C\u884C\u8005\u5B8C\u6574\u8CC7\u6599\u3002</div>'
+      +Array.from({length:need},(_,i)=>regCompanionHtml(i,current[i])).join(''):'';
+  }
+  function regEditCardHtml(){
+    const dietaryField=D.formFields.find(f=>f.field_key==='dietary');
+    let dietaryOpts=[];try{dietaryOpts=JSON.parse(dietaryField?dietaryField.options_json:'[]');}catch(_){}
+    return '<div id="regEditWrap" style="display:none"><div class="card" id="regEditCard"><h2 id="regEditTitle">\u7DE8\u8F2F\u767B\u8A18</h2>'
+    +'<div id="regTourBox"><label>\u5718\u5225</label><select id="regTourSel">'+tourOptions()+'</select></div>'
+    +'<div class="row"><div><label>\u5831\u540D\u672C\u540D *</label><input id="regRealName" maxlength="80"></div>'
+    +'<div><label>\u624B\u6A5F *</label><input id="regPhone" maxlength="20" inputmode="tel" placeholder="09xxxxxxxx"></div></div>'
+    +'<label>\u53C3\u52A0\u4EBA\u6578 *</label><input id="regPeople" type="number" min="1" max="20" value="1">'
+    +'<div id="regCompanionsBox"></div>'
+    +'<h3>\u4E3B\u5831\u540D\u8005\u8B49\u4EF6</h3>'
+    +'<div class="row"><div><label>\u8B77\u7167\u72C0\u614B\uFF08\u9078\u586B\uFF09</label>'+docSelect('regPassportStatus','')+'</div>'
+    +'<div><label>\u8B77\u7167\u6548\u671F\uFF08\u9078\u586B\uFF09</label><input type="date" id="regPassportExpiry"></div></div>'
+    +'<label>\u8B77\u7167\u865F\u78BC</label><input id="regPassportNumber" maxlength="30" placeholder="\u82F1\u6578\u5B57\u6216\u9023\u5B57\u865F">'
+    +'<div class="row"><div><label>\u53F0\u80DE\u8B49\u72C0\u614B\uFF08\u9078\u586B\uFF09</label>'+docSelect('regPermitStatus','')+'</div>'
+    +'<div><label>\u53F0\u80DE\u8B49\u6548\u671F\uFF08\u9078\u586B\uFF09</label><input type="date" id="regPermitExpiry"></div></div>'
+    +'<label>\u53F0\u80DE\u8B49\u865F\u78BC</label><input id="regPermitNumber" maxlength="30" placeholder="\u82F1\u6578\u5B57\u6216\u9023\u5B57\u865F">'
+    +'<h3>\u4F4F\u5BBF\u9700\u6C42</h3><label>\u623F\u578B</label><select id="regRoomType"><option value="single">\u55AE\u4EBA\u623F</option><option value="double">\u96D9\u4EBA\u623F</option><option value="unspecified">\u7531\u9818\u968A\u5B89\u6392</option></select>'
+    +'<div id="regRoommateBox" style="display:none"><label>\u6307\u5B9A\u540C\u623F\u5BA2\u4EBA\u59D3\u540D *</label><input id="regRoommateName" maxlength="80" placeholder="\u5C0D\u65B9\u81EA\u5DF1\u5831\u540D\u4E5F\u53EF\u4EE5\u586B\u5C0D\u65B9\u59D3\u540D"></div>'
+    +'<label>\u98F2\u98DF\u7981\u5FCC</label>'+dietaryOpts.map(o=>'<label style="font-weight:700"><input type="checkbox" class="regDietary" value="'+e(o)+'" style="width:24px;height:24px"> '+e(o)+'</label>').join('')
+    +'<label>\u5099\u8A3B</label><textarea id="regNote" maxlength="1000"></textarea>'
+    +'<label>\u8A02\u91D1\u72C0\u614B</label><select id="regDeposit"><option value="unpaid">\u5F85\u7E73\u8A02\u91D1</option><option value="paid">\u5DF2\u7E73\u8A02\u91D1</option><option value="refunded">\u5DF2\u9000\u6B3E</option></select>'
+    +'<div id="regPickupBox"><h3>\u6A5F\u5834\u63A5\u9001\u9700\u6C42</h3>'
+    +'<label>\u662F\u5426\u9700\u8981\u6A5F\u5834\u63A5\u9001\uFF1F</label><select id="regPickupNeed"><option value="">\u672A\u586B</option><option value="need">\u9700\u8981\u4F86\u56DE\u63A5\u9001</option><option value="none">\u4E0D\u9700\u8981\uFF0C\u81EA\u884C\u524D\u5F80</option></select>'
+    +'<label>\u63A5\u9001\u5730\u5740\uFF08\u51FA\u767C\u8207\u56DE\u7A0B\u540C\u4E00\u500B\u5730\u5740\uFF0C\u9078\u9700\u8981\u6642\u53EF\u5148\u7A7A\u767D\u5F85\u88DC\uFF09</label><input id="regPickupAddress" maxlength="300">'
+    +'<div id="regPickupDetailBox">'
+    +'<div class="row"><div><label>\u51FA\u767C\u642D\u8ECA\u4EBA\u6578</label><input id="regPickupOutPeople" type="number" min="1" max="30" value="1"></div>'
+    +'<div><label>\u51FA\u767C\u884C\u674E\u4EF6\u6578</label><input id="regPickupOutLuggage" type="number" min="0" max="50" value="0"></div></div>'
+    +'<div class="row"><div><label>\u56DE\u7A0B\u642D\u8ECA\u4EBA\u6578</label><input id="regPickupBackPeople" type="number" min="1" max="30" value="1"></div>'
+    +'<div><label>\u56DE\u7A0B\u884C\u674E\u4EF6\u6578</label><input id="regPickupBackLuggage" type="number" min="0" max="50" value="0"></div></div>'
+    +'<label>\u63A5\u9001\u5099\u8A3B</label><input id="regPickupNote" maxlength="500"></div></div>'
+    +'<button class="btn" id="saveRegEdit" type="button">\u5132\u5B58\u767B\u8A18</button>'
+    +'<p class="muted">\u8B49\u4EF6\u865F\u78BC\u53EA\u986F\u793A\u5728\u5F8C\u53F0\u7DE8\u8F2F\u8207\u532F\u51FA\u6A94\u6848\uFF0C\u5BA2\u4EBA\u9801\u770B\u4E0D\u5230\u3002</p>'
+    +'</div></div>';
+  }
+  function openRegForm(mode,reg){
+    regEditMode=mode;regEditId=reg?reg.id:null;
+    document.getElementById('regEditTitle').textContent=mode==='manual'?'\u624B\u52D5\u65B0\u589E\u767B\u8A18\uFF08\u5BA2\u4EBA\u6C92\u52A0 LINE \u4E5F\u53EF\u767B\u8A18\uFF09':'\u7DE8\u8F2F\u767B\u8A18\uFF1A'+(reg?reg.real_name:'');
+    document.getElementById('regTourBox').style.display=mode==='manual'?'':'none';
+    document.getElementById('regPickupDetailBox').style.display=mode==='manual'?'':'none';
+    if(mode==='manual'&&regTourFilter)document.getElementById('regTourSel').value=regTourFilter;
+    document.getElementById('regRealName').value=reg?reg.real_name:'';
+    document.getElementById('regPhone').value=reg?reg.phone:'';
+    document.getElementById('regPeople').value=reg?reg.people:1;
+    document.getElementById('regPassportStatus').value=reg?(reg.passport_status||''):'';
+    document.getElementById('regPassportExpiry').value=reg?(reg.passport_expiry||''):'';
+    document.getElementById('regPassportNumber').value=reg?(reg.passport_number||''):'';
+    document.getElementById('regPermitStatus').value=reg?(reg.taiwan_permit_status||''):'';
+    document.getElementById('regPermitExpiry').value=reg?(reg.taiwan_permit_expiry||''):'';
+    document.getElementById('regPermitNumber').value=reg?(reg.taiwan_permit_number||''):'';
+    let dietary=[];try{dietary=JSON.parse(reg?reg.dietary_json:'[]');}catch(_){}
+    document.querySelectorAll('.regDietary').forEach(c=>c.checked=dietary.includes(c.value));
+    document.getElementById('regRoomType').value=reg?(reg.room_type||'unspecified'):'unspecified';
+    document.getElementById('regRoommateName').value=reg?(reg.roommate_name||''):'';
+    regRoomTouched=!!reg;
+    updateRegRoomUI();
+    document.getElementById('regNote').value=reg?(reg.note||''):'';
+    document.getElementById('regDeposit').value=reg?(reg.deposit_status||'unpaid'):'unpaid';
+    const existingPickup=reg?(D.pickups.find(x=>x.registration_id===reg.id&&x.leg==='out')||null):null;
+    document.getElementById('regPickupNeed').value=reg
+      ?(reg.pickup_needed===1||reg.pickup_needed===0?(reg.pickup_needed?'need':'none')
+        :(existingPickup?existingPickup.need_type:''))
+      :'';
+    document.getElementById('regPickupAddress').value=reg?(reg.pickup_address||existingPickup?.address||''):'';
+    document.getElementById('regPickupOutPeople').value=reg?reg.people:1;
+    document.getElementById('regPickupBackPeople').value=reg?reg.people:1;
+    document.getElementById('regPickupOutLuggage').value=0;
+    document.getElementById('regPickupBackLuggage').value=0;
+    document.getElementById('regPickupNote').value='';
+    renderRegCompanions(reg?(reg.companions_detail||[]):[]);
+    document.getElementById('saveRegEdit').textContent=mode==='manual'?'\u5EFA\u7ACB\u624B\u52D5\u767B\u8A18':'\u5132\u5B58\u767B\u8A18\u4FEE\u6539';
+    openEditModal(document.getElementById('regEditCard'));
+  }
+  window.editReg=id=>{const r=D.registrations.find(x=>x.id===id);if(r)openRegForm('edit',r);};
+  window.manualReg=()=>openRegForm('manual',null);
+  async function saveRegForm(btn){
+    const done=busy(btn,'\u5132\u5B58\u4E2D\u2026');if(!done)return;
+    const companions=collectRegCompanions();
+    const badIdx=companions.findIndex(c=>!c.name);
+    if(badIdx>=0){done();showMsg('\u8ACB\u586B\u7B2C '+(badIdx+1)+' \u4F4D\u540C\u884C\u8005\u59D3\u540D',false);return;}
+    if(document.getElementById('regRoomType').value==='double'
+      &&!document.getElementById('regRoommateName').value.trim()){
+      done();showMsg('\u9078\u96D9\u4EBA\u623F\u8ACB\u586B\u6307\u5B9A\u540C\u623F\u5BA2\u4EBA\u59D3\u540D',false);return;}
+    const body={real_name:document.getElementById('regRealName').value,
+      phone:document.getElementById('regPhone').value,
+      people:Number(document.getElementById('regPeople').value),
+      companions_detail:companions,
+      passport_status:document.getElementById('regPassportStatus').value,
+      passport_expiry:document.getElementById('regPassportExpiry').value,
+      passport_number:document.getElementById('regPassportNumber').value.trim(),
+      taiwan_permit_status:document.getElementById('regPermitStatus').value,
+      taiwan_permit_expiry:document.getElementById('regPermitExpiry').value,
+      taiwan_permit_number:document.getElementById('regPermitNumber').value.trim(),
+      room_type:document.getElementById('regRoomType').value,
+      roommate_name:document.getElementById('regRoommateName').value.trim(),
+      dietary:[...document.querySelectorAll('.regDietary:checked')].map(x=>x.value),
+      note:document.getElementById('regNote').value,
+      pickup_needed:document.getElementById('regPickupNeed').value,
+      pickup_address:document.getElementById('regPickupAddress').value,
+      deposit_status:document.getElementById('regDeposit').value};
+    try{
+      let r;
+      if(regEditMode==='manual'){
+        body.tour_id=Number(document.getElementById('regTourSel').value);
+        const need=document.getElementById('regPickupNeed').value;
+        if(need){
+          body.pickup_need_type=need;
+          body.pickup_out_people=Number(document.getElementById('regPickupOutPeople').value);
+          body.pickup_out_luggage=Number(document.getElementById('regPickupOutLuggage').value);
+          body.pickup_back_people=Number(document.getElementById('regPickupBackPeople').value);
+          body.pickup_back_luggage=Number(document.getElementById('regPickupBackLuggage').value);
+          body.pickup_note=document.getElementById('regPickupNote').value;
+        }
+        try{r=await api('POST','/api/admin/registrations/manual',body);}
+        catch(err){
+          if(err.code==='duplicate_manual'&&confirm(err.message+'\\n\\n\u78BA\u5B9A\u4ECD\u8981\u65B0\u589E\u55CE\uFF1F'))
+            r=await api('POST','/api/admin/registrations/manual',{...body,force:true});
+          else throw err;
+        }
+      }else{
+        r=await api('PUT','/api/admin/registrations/'+regEditId,body);
+      }
+      closeEditModal(true,true);
+      showMsg((regEditMode==='manual'?'\u624B\u52D5\u767B\u8A18\u5DF2\u5EFA\u7ACB':'\u767B\u8A18\u5DF2\u66F4\u65B0')
+        +((r.passportWarnings||[]).length?'\u3002\u8B49\u4EF6\u63D0\u9192\uFF1A'+r.passportWarnings.join(' '):''));
+      tab='regs';await load(true);
+    }catch(err){showMsg(err.message,false);}finally{done();}
+  }
+  let regRoomTouched=false;
+  function updateRegRoomUI(){
+    const box=document.getElementById('regRoommateBox');
+    if(box)box.style.display=document.getElementById('regRoomType').value==='double'?'':'none';
+  }
+  function roomCell(r){
+    const p=r.room_pairing||{};
+    const type=r.room_type||'unspecified';
+    if(type==='single')return '<span class="badge">\u55AE\u4EBA\u623F</span>';
+    if(type==='unspecified')return '<span class="badge">\u7531\u9818\u968A\u5B89\u6392</span>';
+    const cls=p.status==='paired'?'badge ok':'badge';
+    return '<div>\u96D9\u4EBA\u623F<div class="muted">\u540C\u623F\uFF1A'+e(r.roommate_name||'')+'</div>'
+      +'<span class="'+cls+'">'+e(p.label||'')+'</span></div>';
+  }
+  function pickupCell(r){
+    const need=(r.pickup_needed===1||r.pickup_needed===0)?r.pickup_needed
+      :(r.pickup_need_type==='need'?1:(r.pickup_need_type==='none'?0:null));
+    if(need===null)return '<span class="badge">\u672A\u586B</span>';
+    if(need===0)return '<span class="badge">\u4E0D\u9700\u8981</span>';
+    return (r.pickup_address||'').trim()
+      ?'<div>\u9700\u8981\u63A5\u9001<div class="muted">'+e(r.pickup_address)+'</div></div>'
+      :'<span class="badge red">\u9700\u8981\u30FB\u5730\u5740\u5F85\u88DC</span>';
+  }
+  function roomStatsHtml(tid){
+    if(!tid)return '<div class="muted">\u9078\u4E00\u500B\u5718\u5225\u5F8C\uFF0C\u9019\u88E1\u986F\u793A\u8A72\u5718\u4F4F\u5BBF\u7D71\u8A08\uFF08\u55AE\u4EBA\u623F\uFF0F\u96D9\u4EBA\u623F\u914D\u5C0D\uFF0F\u9810\u4F30\u623F\u9593\u6578\uFF09\u3002</div>';
+    const regs=D.registrations.filter(r=>String(r.tour_id)===String(tid));
+    const t=D.tours.find(x=>String(x.id)===String(tid));
+    let single=0,unspecPeople=0,unmatchedPeople=0;
+    const pairKeys=new Set();
+    for(const r of regs){
+      const p=r.room_pairing||{};
+      if(r.room_type==='single')single++;
+      else if(r.room_type==='double'){
+        if(p.status==='paired')pairKeys.add([r.id,p.partnerId||r.id].sort((a,b)=>a-b).join('-'));
+        else unmatchedPeople+=r.people||1;
+      }else unspecPeople+=r.people||1;
+    }
+    const pairedRooms=pairKeys.size;
+    const estimate=single+pairedRooms+Math.ceil(unmatchedPeople/2);
+    return '<div class="warnbox"><b>\u4F4F\u5BBF\u7D71\u8A08\uFF1A'+e(t?t.title:'')+'</b><br>'
+      +'\u55AE\u4EBA\u623F '+single+' \u9593\u30FB\u96D9\u4EBA\u623F\u5DF2\u914D\u5C0D '+pairedRooms+' \u9593\u30FB\u96D9\u4EBA\u623F\u672A\u914D\u5C0D '+unmatchedPeople+' \u4EBA\u30FB\u7531\u9818\u968A\u5B89\u6392 '+unspecPeople+' \u4EBA<br>'
+      +'\u9810\u4F30\u7E3D\u623F\u9593\u6578\u7D04 <b>'+estimate+' \u9593</b>\uFF08\u55AE\u4EBA\u623F\uFF0B\u5DF2\u914D\u5C0D\u96D9\u4EBA\u623F\uFF0B\u672A\u914D\u5C0D\u96D9\u4EBA\u4EE5\u6BCF 2 \u4EBA 1 \u9593\u4F30\u7B97\uFF1B\u4E0D\u542B\u7531\u9818\u968A\u5B89\u6392\uFF0C\u50C5\u4F9B\u4F30\u7B97\uFF09</div>';
+  }
+  function renderRegs(){
+    panel.innerHTML='<div class="card"><h2>\u767B\u8A18\u540D\u55AE</h2><label>\u7BE9\u9078\u5718\u5225</label><select id="regTour"><option value="">\u5168\u90E8\u5718\u5225</option>'+tourOptions(regTourFilter)+'</select>'
+    +'<p><button class="btn gold" type="button" onclick="manualReg()">\uFF0B \u624B\u52D5\u65B0\u589E\u767B\u8A18\uFF08\u8001\u4EBA\u5BB6\u53E3\u982D\u5831\u540D\u7528\uFF09</button></p>'
+    +'<p class="muted">\u624B\u52D5\u767B\u8A18\u4E0D\u7528\u5BA2\u4EBA\u52A0 LINE\uFF1B\u624B\u52D5\u767B\u8A18\u8005\u6536\u4E0D\u5230 LINE \u79C1\u8A0A\uFF0C\u5718\u8CBB\u8207\u914D\u8ECA\u8981\u6253\u96FB\u8A71\u901A\u77E5\u3002</p>'
+    +'<div id="roomStats" style="margin-top:10px"></div></div>'
+    +regEditCardHtml()
+    +'<div class="tablewrap"><table class="reg-table"><thead><tr><th>\u5718\u5225</th><th>\u5831\u540D\u672C\u540D\uFF0FLINE</th><th>\u624B\u6A5F</th><th>\u4EBA\u6578\uFF0F\u540C\u884C\u8005</th><th>\u98F2\u98DF\uFF0F\u5099\u8A3B\uFF0F\u81EA\u8A02\u6B04\u4F4D</th><th>\u4F4F\u5BBF</th><th>\u6A5F\u5834\u63A5\u9001</th><th>\u8B49\u4EF6</th><th>\u8A02\u91D1</th><th>\u64CD\u4F5C</th></tr></thead><tbody id="regRows"></tbody></table></div>';
+    const onRegPeople=()=>{renderRegCompanions();
+      const people=parseInt(document.getElementById('regPeople').value,10)||1;
+      if(people>=2&&!regRoomTouched){
+        document.getElementById('regRoomType').value='double';
+        const names=collectRegCompanions().map(c=>c.name).filter(Boolean).join('\u3001');
+        const mate=document.getElementById('regRoommateName');
+        if(names&&!mate.value)mate.value=names;
+      }
+      updateRegRoomUI();};
+    document.getElementById('regPeople').addEventListener('input',onRegPeople);
+    document.getElementById('regPeople').addEventListener('change',onRegPeople);
+    document.getElementById('regRoomType').addEventListener('change',()=>{regRoomTouched=true;updateRegRoomUI();});
+    document.getElementById('regCompanionsBox').addEventListener('input',()=>{
+      if(!regRoomTouched&&document.getElementById('regRoomType').value==='double'){
+        const names=collectRegCompanions().map(c=>c.name).filter(Boolean).join('\u3001');
+        if(names)document.getElementById('regRoommateName').value=names;
+      }});
+    document.getElementById('saveRegEdit').onclick=ev=>saveRegForm(ev.target);
+    const draw=()=>{const tid=regTour.value;const rows=D.registrations.filter(r=>!tid||String(r.tour_id)===tid);
+      regRows.innerHTML=rows.map(r=>'<tr><td><b>'+e(r.tour_title)+'</b></td><td><b>'+e(r.real_name)+'</b>'
+      +(r.is_manual?'<div><span class="badge red">\u624B\u52D5\u767B\u8A18\u30FB\u7121 LINE</span></div>':'<div class="muted">LINE\uFF1A'+e(r.line_display_name)+'</div>')+'</td>'
+      +'<td>'+e(r.phone)+'</td><td>'+r.people+' \u4EBA'
+      +((r.companions_detail||[]).length?(r.companions_detail||[]).map(companionBadge).join('')
+        :(r.companions?'<div class="muted">'+e(r.companions)+'</div>':''))
+      +'</td>'
+      +'<td>'+regDetails(r)+'</td>'
+      +'<td>'+roomCell(r)+'</td>'
+      +'<td>'+pickupCell(r)+'</td>'
+      +'<td>'+docBadge('\u8B77\u7167',r.passport_assessment,r.passport_status,r.passport_expiry)
+      +'<div class="muted">\u8B77\u7167\u865F\u78BC\uFF1A'+(r.passport_number?'\u5DF2\u586B':'\u672A\u586B')+'</div>'
+      +docBadge('\u53F0\u80DE\u8B49',r.taiwan_permit_assessment,r.taiwan_permit_status,r.taiwan_permit_expiry)
+      +'<div class="muted">\u53F0\u80DE\u8B49\u865F\u78BC\uFF1A'+(r.taiwan_permit_number?'\u5DF2\u586B':'\u672A\u586B')+'</div>'
+      +(r.tour_departure_date?'<div class="muted">\u51FA\u767C '+e(r.tour_departure_date)+'</div>':'')+'</td>'
+      +'<td>'+(r.deposit_needs_review?'<div class="badge red">\u8A02\u91D1\u5F85\u78BA\u8A8D\uFF08\u4EBA\u6578\u6709\u8B8A\u52D5\uFF09</div>':'')+'<select class="deposit-select" onchange="setDeposit('+r.id+',this)"><option value="unpaid" '+(r.deposit_status==='unpaid'?'selected':'')+'>\u5F85\u7E73\u8A02\u91D1</option><option value="paid" '+(r.deposit_status==='paid'?'selected':'')+'>\u5DF2\u7E73\u8A02\u91D1</option><option value="refunded" '+(r.deposit_status==='refunded'?'selected':'')+'>\u5DF2\u9000\u6B3E</option></select></td>'
+      +'<td><button class="btn small alt" type="button" onclick="editReg('+r.id+')">\u7DE8\u8F2F</button></td></tr>').join('')
+      ||'<tr><td colspan="10">\u5C1A\u7121\u767B\u8A18\u8CC7\u6599</td></tr>';
+      document.getElementById('roomStats').innerHTML=roomStatsHtml(tid);};
+    regTour.onchange=()=>{regTourFilter=regTour.value;draw();};draw();
+  }
+  window.setDeposit=async(id,sel)=>{const deposit_status=sel.value;const r=D.registrations.find(x=>x.id===id);
+    const label={unpaid:'\u5F85\u7E73\u8A02\u91D1',paid:'\u5DF2\u7E73\u8A02\u91D1',refunded:'\u5DF2\u9000\u6B3E'}[deposit_status]||deposit_status;
+    if(r&&r.deposit_status===deposit_status)return;
+    if(!confirm('\u628A\u300C'+(r?r.real_name:'')+'\u300D\uFF08'+(r?r.tour_title:'')+'\uFF09\u7684\u8A02\u91D1\u6539\u6210\u300C'+label+'\u300D\uFF1F')){sel.value=r?r.deposit_status:'unpaid';return;}
+    sel.disabled=true;
+    try{await api('PUT','/api/admin/registrations/'+id+'/deposit',{deposit_status});
+      if(r){r.deposit_status=deposit_status;r.deposit_needs_review=false;}
+      showMsg('\u8A02\u91D1\u72C0\u614B\u5DF2\u66F4\u65B0');renderRegs();}
+    catch(err){showMsg(err.message,false);renderRegs();}};
+
+  function renderSend(){
+    panel.innerHTML='<div class="card"><h2>\u767C\u5718\u8CBB\uFF0F\u901A\u77E5</h2>'
+    +'<label>\u767C\u9001\u7A2E\u985E</label><select id="sendKind"><option value="tour_notice">\u5718\u8CBB\uFF0F\u5718\u5225\u901A\u77E5\uFF08\u53EA\u7D66\u5DF2\u767B\u8A18\u8005\uFF09</option><option value="announcement">\u65B0\u5718\u9810\u544A\uFF08\u5DF2\u77E5\u597D\u53CB\uFF0C\u4E0D\u653E\u50F9\u683C\uFF09</option></select>'
+    +'<div id="sendTourBox"><label>\u52FE\u9078\u5718\u5225\uFF08\u53EF\u591A\u5718\uFF0C\u81EA\u52D5\u53BB\u91CD\uFF09</label>'+D.tours.map(t=>'<label style="font-weight:700"><input type="checkbox" class="sendTour" value="'+t.id+'" style="width:24px;height:24px"> '+e(t.title)+'</label>').join('')+'</div>'
+    +'<div id="sendAnnounceNote" class="warnbox" style="display:none">\u65B0\u5718\u9810\u544A\u5C07\u767C\u7D66\u5168\u90E8\u5DF2\u77E5\u597D\u53CB\uFF0C\u52FE\u9078\u5718\u5225\u4E0D\u5F71\u97FF\u6536\u4EF6\u4EBA\uFF0C\u6240\u4EE5\u4E0D\u7528\u52FE\u5718\u5225\u3002\u9810\u544A\u4E0D\u8981\u653E\u50F9\u683C\u3002</div>'
+    +'<label>\u6A19\u984C</label><input id="sendTitle" maxlength="120" placeholder="\u4F8B\uFF1A\u5357\u7586\u5718\u8CBB\u901A\u77E5"><div class="muted" data-counter="sendTitle" data-max="120"></div>'
+    +'<label>\u8A0A\u606F\u5167\u5BB9</label><textarea id="sendBody" maxlength="4500" style="min-height:150px"></textarea><div class="muted" data-counter="sendBody" data-max="4500"></div>'
+    +'<div id="sendPreview" class="warnbox">\u5148\u6309\u9810\u89BD\uFF0C\u78BA\u8A8D\u53BB\u91CD\u5F8C\u4EBA\u6578\u8207\u984D\u5EA6\uFF0C\u518D\u9001\u51FA\u3002</div>'
+    +'<button class="btn gold" id="previewSend">\u9810\u89BD\u4EBA\u6578\u8207\u984D\u5EA6</button> <button class="btn green" id="doSend">\u78BA\u8A8D\u5F8C\u79C1\u8A0A\u9001\u51FA</button>'
+    +'<p class="muted">\u6C92\u767B\u8A18\u7684\u5E7D\u9748\u597D\u53CB\u6536\u4E0D\u5230\u5718\u8CBB\u3002Messaging API token \u672A\u8A2D\u5B9A\u6642\u6703\u660E\u78BA\u5831\u932F\uFF0C\u4E0D\u6703\u5047\u88DD\u9001\u51FA\u3002</p></div>'
+    +'<div class="card"><h3>\u6700\u8FD1\u767C\u9001\u7D00\u9304</h3>'+(D.campaigns.map(c=>'<p><b>'+e(c.title||zh(c.kind))+'</b>\u30FB'+e(zh(c.kind))+'\u30FB'+e(zh(c.status))+'\u30FB\u9810\u8A08 '+c.recipient_count+' \u4EBA\u30FB\u6210\u529F '+(c.sent_count||0)+'\u30FB\u5931\u6557 '+(c.failed_count||0)+'\u30FB\u5C01\u9396 '+(c.blocked_count||0)+'<div class="muted">'+e(fmtTime(c.created_at))+'</div></p>').join('')||'<p class="muted">\u5C1A\u7121\u7D00\u9304</p>')+'</div>';
+    let previewData=null;
+    const payload=()=>({kind:sendKind.value,
+      tour_ids:sendKind.value==='announcement'?[]:[...document.querySelectorAll('.sendTour:checked')].map(x=>Number(x.value)),
+      title:sendTitle.value,body:sendBody.value});
+    const invalidate=()=>{
+      if(previewData||sendPreviewKey){
+        previewData=null;sendPreviewKey='';sendPreviewWarnings=[];
+        sendPreview.innerHTML='<b>\u5167\u5BB9\u5DF2\u8B8A\u66F4\uFF0C\u8ACB\u91CD\u65B0\u9810\u89BD</b>\u4EBA\u6578\u8207\u984D\u5EA6\u5F8C\u518D\u9001\u51FA\u3002';
+      }
+    };
+    const toggleKind=()=>{
+      const ann=sendKind.value==='announcement';
+      document.getElementById('sendTourBox').style.display=ann?'none':'';
+      document.getElementById('sendAnnounceNote').style.display=ann?'':'none';
+      invalidate();
+    };
+    sendKind.onchange=toggleKind;
+    [sendTitle,sendBody].forEach(el=>el.addEventListener('input',invalidate));
+    document.querySelectorAll('.sendTour').forEach(el=>el.addEventListener('change',invalidate));
+    previewSend.onclick=async()=>{const done=busy(previewSend,'\u9810\u89BD\u4E2D\u2026');if(!done)return;
+      try{const body=payload();const r=await api('POST','/api/admin/send/preview',body);
+      previewData=r;sendPreviewKey=JSON.stringify(body);sendPreviewWarnings=r.warnings||[];
+      const over=r.recipientCount>r.lineRemainingEstimate||r.enoughQuotaEstimate===false;
+      sendPreview.innerHTML=(body.kind==='announcement'
+          ?'\u65B0\u5718\u9810\u544A\u5C07\u767C\u7D66<b>\u5168\u90E8\u5DF2\u77E5\u597D\u53CB\u5171 '+r.recipientCount+' \u4EBA</b>\uFF0C\u52FE\u9078\u5718\u5225\u4E0D\u5F71\u97FF\u6536\u4EF6\u4EBA\u3002'
+          :'\u53BB\u91CD\u5F8C\u5BE6\u969B\u6536\u4EF6\uFF1A<b>'+r.recipientCount+' \u4EBA</b>\u3002')
+      +'<br>\u672C\u6B21\u6263 LINE \u984D\u5EA6 '+r.recipientCount+' \u5247\uFF1B\u672C\u6708\u4F30\u7B97\u5269\u9918 '+r.lineRemainingEstimate+' \u5247\u3002'
+      +(r.blockedExcluded?'<br>\u53E6\u6709 '+r.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664\uFF0C\u6536\u4E0D\u5230\u9019\u5247\u8A0A\u606F\u3002':'')+(r.manualExcluded?'<br>\u53E6\u6709 '+r.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u6536\u4E0D\u5230\u9019\u5247\u8A0A\u606F\uFF0C\u9700\u96FB\u8A71\u901A\u77E5\u3002':'')
+      +(over?'<br><b style="color:#a3242a">\u6CE8\u610F\uFF1A\u6536\u4EF6\u4EBA\u6578\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u4F30\u7B97\u5269\u9918\uFF0C\u9001\u51FA\u53EF\u80FD\u7522\u751F\u8CBB\u7528\uFF0C\u9001\u51FA\u6642\u6703\u518D\u8DF3\u78BA\u8A8D\u3002</b>':'')
+      +((r.warnings||[]).length?'<br>'+r.warnings.map(e).join('<br>'):'');
+      }catch(err){showMsg(err.message,false);}finally{done();}};
+    doSend.onclick=async()=>{
+      const body=payload();
+      if(!previewData||sendPreviewKey!==JSON.stringify(body)){showMsg('\u5167\u5BB9\u6216\u52FE\u9078\u5718\u5225\u5DF2\u8B8A\u66F4\uFF0C\u8ACB\u5148\u91CD\u65B0\u9810\u89BD\u4EBA\u6578\u8207\u984D\u5EA6',false);return;}
+      if(sendPreviewWarnings.length&&!confirm(sendPreviewWarnings.join('\\n')+'\\n\\n\u4ECD\u8981\u9001\u51FA\u55CE\uFF1F'))return;
+      if(sendPreviewWarnings.length)body.confirm_price_warning=true;
+      const tourNames=body.kind==='announcement'?'\u5168\u90E8\u5DF2\u77E5\u597D\u53CB'
+        :D.tours.filter(t=>body.tour_ids.includes(t.id)).map(t=>t.title).join('\u3001');
+      const confirmText='\u78BA\u5B9A\u79C1\u8A0A\u9001\u51FA\uFF1F\\n\u7A2E\u985E\uFF1A'+(body.kind==='announcement'?'\u65B0\u5718\u9810\u544A':'\u5718\u8CBB\uFF0F\u5718\u5225\u901A\u77E5')
+        +'\\n\u6536\u4EF6\u5C0D\u8C61\uFF1A'+tourNames+'\uFF0C\u5171 '+previewData.recipientCount+' \u4EBA'
+        +(previewData.blockedExcluded?'\\n\u53E6\u6709 '+previewData.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664':'')+(previewData.manualExcluded?'\\n\u53E6\u6709 '+previewData.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u9700\u96FB\u8A71\u901A\u77E5':'')
+        +'\\n\u6263 LINE \u984D\u5EA6 '+previewData.recipientCount+' \u5247\uFF0C\u672C\u6708\u4F30\u7B97\u5269\u9918 '+previewData.lineRemainingEstimate+' \u5247';
+      if(!confirm(confirmText))return;
+      const sig=JSON.stringify(body);
+      if(!sendIdempotencyKey||sendKeyFor!==sig){sendIdempotencyKey=newKey();sendKeyFor=sig;}
+      body.idempotency_key=sendIdempotencyKey;
+      const done=busy(doSend,'\u9001\u51FA\u4E2D\u2026');if(!done)return;
+      const finish=async r=>{
+        sendIdempotencyKey='';sendKeyFor='';sendPreviewKey='';sendPreviewWarnings=[];previewData=null;
+        showMsg(r.idempotent?'\u9019\u5247\u8A0A\u606F\u5148\u524D\u5DF2\u6210\u529F\u9001\u51FA\uFF0C\u6C92\u6709\u91CD\u8907\u767C\u9001\uFF0C\u4E5F\u6C92\u6709\u91CD\u8907\u6263\u984D\u5EA6\u3002'
+          :'\u767C\u9001\u5B8C\u6210\uFF1A\u6210\u529F '+r.sent+'\u3001\u5931\u6557 '+r.failed+'\u3001\u5C01\u9396/\u7121\u6CD5\u63A8\u64AD '+r.blocked
+            +(r.blockedExcluded?'\u3001\u53E6\u6709 '+r.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u88AB\u6392\u9664':'')+(r.manualExcluded?'\u3001\u53E6\u6709 '+r.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u8ACB\u6253\u96FB\u8A71\u901A\u77E5':''));
+        await load(true);
+      };
+      try{await finish(await api('POST','/api/admin/send',body));}
+      catch(err){
+        if(err.code==='over_quota'&&err.data){
+          const d=err.data;
+          if(confirm('\u6536\u4EF6\u4EBA '+d.recipientCount+' \u4EBA\uFF0C\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u4F30\u7B97\u5269\u9918 '+d.lineRemainingEstimate+' \u5247\uFF0C\u9001\u51FA\u53EF\u80FD\u7522\u751F\u8CBB\u7528\u3002'
+            +(d.blockedExcluded?'\\n\u53E6\u6709 '+d.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664\u3002':'')+(d.manualExcluded?'\\n\u53E6\u6709 '+d.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u9700\u96FB\u8A71\u901A\u77E5\u3002':'')
+            +'\\n\\n\u78BA\u5B9A\u4ECD\u8981\u9001\u51FA\u55CE\uFF1F')){
+            try{await finish(await api('POST','/api/admin/send',{...body,confirm_over_quota:true}));}
+            catch(err2){showMsg(err2.message,false);}
+          }else showMsg('\u5DF2\u53D6\u6D88\u9001\u51FA\uFF0C\u6C92\u6709\u6263\u984D\u5EA6',false);
+        }else showMsg(err.message,false);
+      }finally{done();}
+    };
+  }
+
+  let assignDrafts={},pickPreviewData=null;
+  function invalidatePickPreview(){
+    if(pickPreviewData||pickPreviewKey){
+      pickPreviewData=null;pickPreviewKey='';
+      const m=document.getElementById('pickMsg');
+      if(m)m.innerHTML='<b>\u6392\u8ECA\u6216\u9078\u64C7\u5DF2\u8B8A\u66F4\uFF0C\u8ACB\u91CD\u65B0\u9810\u89BD</b>\u5F85\u901A\u77E5\u4EBA\u6578\u8207\u984D\u5EA6\u5F8C\u518D\u901A\u77E5\u3002';
+    }
+  }
+  function renderPickup(){
+    panel.innerHTML='<div class="card"><h2>\u6A5F\u5834\u63A5\u9001\u6392\u8ECA</h2><div class="row"><div><label>\u5718\u5225</label><select id="pTour">'+tourOptions()+'</select></div>'
+    +'<div><label>\u6BB5\u5225</label><select id="pLeg"><option value="out">\u51FA\u767C\u63A5\u9001</option><option value="back">\u56DE\u7A0B\u63A5\u9001</option></select></div></div>'
+    +'<p class="muted">\u6BCF\u4E00\u5718\u51FA\u767C\u8207\u56DE\u7A0B\u7D81\u5B9A\u540C\u4E00\u500B\u5730\u5740\u3001\u4E0D\u80FD\u55AE\u8D9F\uFF1B\u8ECA\u8F1B\u8207\u6642\u9593\u4ECD\u7531\u7238\u7238\u9010\u6BB5\u6392\u3002\u4E0D\u540C\u5718\u4E0D\u5171\u7528\u3002</p></div>'
+    +'<div class="card" id="vehicleFormCard"><h3 id="vehicleFormTitle">\u5EFA\u7ACB\u8ECA\u8F1B\uFF08\u53EA\u7528\u65BC\u9019\u4E00\u5718\u9019\u4E00\u6BB5\uFF09</h3><p class="muted">\u9019\u88E1\u5EFA\u7ACB\u7684\u8ECA\u53EA\u5C6C\u65BC\u76EE\u524D\u9078\u7684\u5718\u5225\u548C\u6BB5\u5225\uFF0C\u4E0D\u662F\u5E38\u7528\u8CC7\u6599\u3002\u5E38\u7528\u53F8\u6A5F\u5728\u300C\u5E38\u7528\u53F8\u6A5F\u300D\u9801\u7DAD\u8B77\uFF0C\u5957\u7528\u7BC4\u672C\u53EA\u662F\u628A\u53F8\u6A5F\u59D3\u540D\u3001\u96FB\u8A71\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u5E36\u9032\u4F86\u3002</p><label>\u5957\u7528\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C</label><select id="tplSel"><option value="">\u4E0D\u5957\u7528\uFF0C\u81EA\u5DF1\u586B</option>'
+    +D.driverTemplates.filter(t=>t.active).map(t=>'<option value="'+t.id+'">'+e(t.name)+'\u30FB'+e(t.vehicle_type)+'\u30FB'+e(t.plate)+'</option>').join('')+'</select>'
+    +'<div class="row"><div><label>\u7B2C\u5E7E\u8ECA\uFF08\u6BCF\u5718\u6BCF\u6BB5\u91CD\u65B0\u7DE8\u865F\uFF0C\u4E0D\u5B58\u5165\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C\uFF09</label><input id="vNo" maxlength="40" placeholder="\u7B2C 1 \u8ECA"></div><div><label>\u8ECA\u578B\uFF08\u81EA\u7531\u8F38\u5165\uFF09</label><input id="vType" maxlength="80" placeholder="\u4E5D\u4EBA\u5EA7"></div></div>'
+    +'<div class="row"><div><label>\u8ECA\u724C</label><input id="vPlate" maxlength="30"></div><div><label>\u5EA7\u4F4D\u6578\uFF08\u9078\u586B\uFF09</label><input id="vSeats" type="number" min="1" max="100"></div></div>'
+    +'<div class="row"><div><label>\u53F8\u6A5F\u59D3\u540D</label><input id="vDriver" maxlength="80"></div><div><label>\u53F8\u6A5F\u96FB\u8A71</label><input id="vPhone" maxlength="40"></div></div>'
+    +'<button class="btn" id="saveVehicle">\u5EFA\u7ACB\u9019\u53F0\u8ECA</button></div>'
+    +'<div id="vehicleBox"></div><div class="card"><h3>\u5BA2\u4EBA\u63A5\u9001\u6E05\u55AE</h3><div id="ackSummary"></div><div id="pickRows"></div>'
+    +'<button class="btn gold" id="pickPreview">\u9810\u89BD\u5F85\u901A\u77E5\u5BA2\u4EBA</button> <button class="btn green" id="pickNotify">\u901A\u77E5\u5DF2\u6392\u8ECA\u5BA2\u4EBA</button>'
+    +'<div id="pickMsg" class="warnbox" style="margin-top:10px">\u6392\u597D\u8ECA\u8F1B\u8207\u6642\u9593\u5F8C\uFF0C\u5148\u9810\u89BD\u518D\u901A\u77E5\u3002\u6539\u8ECA\u8F1B\u6216\u6642\u9593\u5F8C\uFF0C\u53D7\u5F71\u97FF\u5BA2\u4EBA\u6703\u56DE\u5230\u5F85\u901A\u77E5\u3002</div></div>';
+    if(pickupTourId&&[...pTour.options].some(o=>o.value===pickupTourId))pTour.value=pickupTourId;pLeg.value=pickupLeg;
+    let vNoManual=false,vehicleBaseline='';
+    const vehicleSnapshot=()=>[tplSel.value,vNo.value,vType.value,vPlate.value,vSeats.value,vDriver.value,vPhone.value].join('\\u0001');
+    const tourName=()=>{const t=D.tours.find(x=>String(x.id)===pTour.value);return t?t.title:'';};
+    const legName=()=>pLeg.value==='out'?'\u51FA\u767C\u63A5\u9001':'\u56DE\u7A0B\u63A5\u9001';
+    vNo.addEventListener('input',()=>{vNoManual=true;});
+    const draw=()=>{
+      const tid=Number(pTour.value),leg=pLeg.value;pickupTourId=pTour.value;pickupLeg=leg;
+      vehicleFormTitle.textContent=(editingVehicleId?'\u7DE8\u8F2F\u8ECA\u8F1B':'\u5EFA\u7ACB\u8ECA\u8F1B')+'\uFF1A'+tourName()+'\u30FB'+legName()+'\uFF08\u53EA\u7528\u65BC\u9019\u4E00\u5718\u9019\u4E00\u6BB5\uFF09';
+      const vs=D.vehicles.filter(v=>v.tour_id===tid&&v.leg===leg);
+      if(!editingVehicleId&&!vNoManual) vNo.value='\u7B2C '+(vs.length+1)+' \u8ECA';
+      vehicleBox.innerHTML=vs.map(v=>{const list=D.pickups.filter(p=>p.vehicle_id===v.id&&p.status==='assigned');const people=list.reduce((a,p)=>a+p.people,0);const bags=list.reduce((a,p)=>a+p.luggage,0);
+        return '<div class="card"><b style="font-size:22px">'+e(v.vehicle_no)+'</b> <span class="badge">'+e(v.vehicle_type)+'</span> <span class="badge">'+e(v.plate)+'</span>'
+        +'<div class="muted">\u53F8\u6A5F '+e(v.driver_name)+'\u30FB'+e(v.driver_phone)+(v.seats?'\u30FB'+v.seats+' \u5EA7':'')+'<br>\u5DF2\u6392 '+list.length+' \u7D44\u30FB'+people+' \u4EBA\u30FB\u884C\u674E '+bags+' \u4EF6</div>'
+        +(v.seats&&people>v.seats?'<div class="err">\u4EBA\u6578\u8D85\u904E\u5EA7\u4F4D\u6578\uFF0C\u8ACB\u5206\u8ECA\u6216\u63DB\u8ECA\u3002</div>':'')+'<button class="btn small alt" onclick="editVehicle('+v.id+')">\u7DE8\u8F2F\u9019\u53F0\u8ECA</button> <button class="btn small" onclick="deleteVehicle('+v.id+','+list.length+',this)">\u522A\u9664\u9019\u53F0\u8ECA</button></div>';}).join('')||'<div class="card muted">\u9019\u4E00\u5718\u9019\u4E00\u6BB5\u5C1A\u672A\u5EFA\u7ACB\u8ECA\u8F1B\u3002</div>';
+      const rows=D.pickups.filter(p=>p.tour_id===tid&&p.leg===leg);
+      const notifiedRows=rows.filter(p=>p.status==='assigned'&&p.notified_at);
+      const unacked=notifiedRows.filter(p=>!p.acknowledged_at);
+      ackSummary.innerHTML=notifiedRows.length
+        ?'<div class="'+(unacked.length?'warnbox':'okbox')+'" style="margin-bottom:10px">\u914D\u8ECA\u78BA\u8A8D\uFF1A\u5DF2\u901A\u77E5 '+notifiedRows.length+' \u7D44\uFF0C\u5DF2\u78BA\u8A8D '+(notifiedRows.length-unacked.length)+' \u7D44'
+          +(unacked.length?'\uFF0C<b>\u5C1A\u672A\u78BA\u8A8D '+unacked.length+' \u7D44</b>\uFF08'+e(unacked.map(p=>p.real_name).join('\u3001'))+'\uFF09\uFF0C\u51FA\u767C\u524D\u8ACB\u9010\u4E00\u6253\u96FB\u8A71\u78BA\u8A8D\u3002':'\uFF0C\u5168\u90E8\u5DF2\u78BA\u8A8D\u3002')+'</div>'
+        :'';
+      pickRows.innerHTML=rows.length?rows.map(p=>{
+        if(p.need_type==='none'||p.status==='not_needed'){
+          return '<div class="card" style="opacity:.55;background:#f3efe8"><b>'+e(p.real_name)+'</b> <span class="muted">LINE\uFF1A'+e(p.line_display_name)+'</span> '
+          +'<span class="badge">\u4E0D\u9700\u63A5\u9001</span><div class="muted">'+p.people+' \u4EBA\u30FB\u884C\u674E '+p.luggage+' \u4EF6\uFF08\u5BA2\u4EBA\u767B\u8A18\u4E0D\u9700\u63A5\u9001\uFF0C\u4E0D\u7528\u6392\u8ECA\uFF09</div></div>';
+        }
+        const draft=assignDrafts[p.id]||{};
+        const vehVal=draft.vehicle_id!==undefined?draft.vehicle_id:(p.vehicle_id||'');
+        const timeVal=draft.pickup_time!==undefined?draft.pickup_time:(p.pickup_time||'');
+        const dirty=draft.vehicle_id!==undefined||draft.pickup_time!==undefined;
+        return '<div class="card"><b>'+e(p.real_name)+'</b> <span class="muted">LINE\uFF1A'+e(p.line_display_name)+'</span> '
+        +'<span class="badge '+(p.status==='assigned'?'ok':'')+'">'+e(zh(p.status))+'</span>'
+        +(dirty?'<span class="badge red">\u672A\u5132\u5B58\u4FEE\u6539</span>':'')
+        +((p.address||'').trim()?'<div>'+e(p.address)+'</div>'
+          :'<div><span class="badge red">\u9700\u8981\u63A5\u9001\u30FB\u5730\u5740\u5F85\u88DC</span><div class="muted">\u5730\u5740\u5F85\u88DC\uFF0C\u4E0D\u80FD\u6392\u8ECA\u901A\u77E5\uFF1B\u8ACB\u5BA2\u4EBA\u88DC\u5730\u5740\u6216\u5728\u767B\u8A18\u540D\u55AE\u7DE8\u8F2F\u88DC\u4E0A\u3002</div></div>')
+        +'<div class="muted">'+p.people+' \u4EBA\u30FB\u884C\u674E '+p.luggage+' \u4EF6\u30FB'+e((p.special||[]).join('\u3001'))+'</div>'
+        +'<div class="row"><div><label>\u5206\u914D\u8ECA\u8F1B</label><select id="veh-'+p.id+'" onchange="draftAssign('+p.id+')"><option value="">\u5F85\u6392\u8ECA</option>'
+        +vs.map(v=>'<option value="'+v.id+'" '+(String(vehVal)===String(v.id)?'selected':'')+'>'+e(v.vehicle_no)+'\u30FB'+e(v.vehicle_type)+'\u30FB'+e(v.plate)+'</option>').join('')+'</select></div>'
+        +'<div><label>\u63A5\u9001\u6642\u9593</label><input id="time-'+p.id+'" type="time" value="'+e(timeVal)+'" onchange="draftAssign('+p.id+')" oninput="draftAssign('+p.id+')"></div></div>'
+        +'<button class="btn small" onclick="assignPickup('+p.id+',this)">\u5132\u5B58\u6392\u8ECA</button> '
+        +'<span class="muted">'+(p.notified_at?'\u5DF2\u901A\u77E5 '+e(fmtTime(p.notified_at)):'\u5F85\u901A\u77E5')+'</span> '
+        +(p.notified_at?(p.acknowledged_at
+          ?'<span class="badge ok">\u5DF2\u78BA\u8A8D '+e(fmtTime(p.acknowledged_at).slice(11))+'</span>'
+          :'<span class="badge">\u5C1A\u672A\u78BA\u8A8D</span>'):'')
+        +'</div>';
+      }).join('')
+        :'<p class="muted">\u5C1A\u7121\u5BA2\u4EBA\u586B\u5BEB\u9019\u4E00\u5718\u9019\u4E00\u6BB5\u63A5\u9001\u8CC7\u6599\u3002</p>';
+    };
+    window.__redrawPickup=draw;
+    const switchGuard=(sel,prev)=>{
+      if(!editingVehicleId&&vehicleBaseline&&vehicleSnapshot()!==vehicleBaseline){
+        if(!confirm('\u8ECA\u8F1B\u8868\u55AE\u6709\u5C1A\u672A\u5132\u5B58\u7684\u5167\u5BB9\uFF0C\u5207\u63DB\u5718\u5225\uFF0F\u6BB5\u5225\u6703\u6E05\u7A7A\uFF0C\u78BA\u5B9A\u5207\u63DB\u55CE\uFF1F')){sel.value=prev;return false;}
+        tplSel.value='';vType.value='';vPlate.value='';vSeats.value='';vDriver.value='';vPhone.value='';vNoManual=false;
+      }
+      invalidatePickPreview();draw();vehicleBaseline=vehicleSnapshot();return true;
+    };
+    pTour.onchange=()=>switchGuard(pTour,pickupTourId);
+    pLeg.onchange=()=>switchGuard(pLeg,pickupLeg);
+    draw();vehicleBaseline=vehicleSnapshot();
+    tplSel.onchange=()=>{const t=D.driverTemplates.find(x=>String(x.id)===tplSel.value);if(!t)return;vType.value=t.vehicle_type;vPlate.value=t.plate;vSeats.value=t.seats||'';vDriver.value=t.name;vPhone.value=t.phone;};
+    saveVehicle.onclick=async()=>{const done=busy(saveVehicle,editingVehicleId?'\u5132\u5B58\u4E2D\u2026':'\u5EFA\u7ACB\u4E2D\u2026');if(!done)return;
+      try{
+        const vehicleBody={vehicle_no:vNo.value,vehicle_type:vType.value,plate:vPlate.value,
+          seats:vSeats.value?Number(vSeats.value):null,driver_name:vDriver.value,driver_phone:vPhone.value};
+        const send=force=>{
+          const b=force?{...vehicleBody,force:true}:vehicleBody;
+          return editingVehicleId
+            ?api('PUT','/api/admin/vehicles/'+editingVehicleId,b)
+            :api('POST','/api/admin/vehicles',{tour_id:Number(pTour.value),leg:pLeg.value,...b,template_id:tplSel.value?Number(tplSel.value):null});
+        };
+        try{await send(false);}
+        catch(err){
+          if(err.status===409&&(err.code==='duplicate_plate'||err.code==='seats_below_assigned')){
+            if(!confirm(err.message+'\\n\\n\u78BA\u5B9A\u4ECD\u8981\u5F37\u5236\u5132\u5B58\u55CE\uFF1F'))return;
+            await send(true);
+          }else throw err;
+        }
+        if(editingVehicleId){
+          editingVehicleId=null;closeEditModal(false,true);showMsg('\u8ECA\u8F1B\u5DF2\u66F4\u65B0\uFF1B\u8ECA\u865F\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u6216\u53F8\u6A5F\u6709\u6539\u6642\uFF0C\u5DF2\u6392\u5BA2\u4EBA\u6703\u56DE\u5230\u5F85\u901A\u77E5');
+        }else{
+          showMsg('\u8ECA\u8F1B\u5DF2\u5EFA\u7ACB\uFF08\u5957\u7528\u7BC4\u672C\u5F8C\u70BA\u8A72\u5718\u7368\u7ACB\u5FEB\u7167\uFF09');
+        }
+        invalidatePickPreview();tab='pickup';await load(true);
+      }catch(err){showMsg(err.message,false);}finally{done();}};
+    const previewKeyNow=()=>pTour.value+'|'+pLeg.value+'|'+D.pickups
+      .filter(p=>p.tour_id===Number(pTour.value)&&p.leg===pLeg.value&&p.status==='assigned'&&!p.notified_at)
+      .map(p=>p.id+':'+p.vehicle_id+':'+p.pickup_time).join(',');
+    pickPreview.onclick=async()=>{const done=busy(pickPreview,'\u9810\u89BD\u4E2D\u2026');if(!done)return;
+      try{const r=await api('POST','/api/admin/pickup/notify/preview',{tour_id:Number(pTour.value),leg:pLeg.value});
+      pickPreviewData=r;pickPreviewKey=previewKeyNow();
+      pickMsg.innerHTML='\u300C'+e(tourName())+'\u300D'+legName()+'\uFF1A\u5F85\u901A\u77E5 <b>'+r.recipientCount+' \u4EBA</b>\uFF0C\u6263 LINE \u984D\u5EA6 '+r.recipientCount+' \u5247\uFF0C\u672C\u6708\u4F30\u7B97\u5269\u9918 '+r.lineRemainingEstimate+' \u5247\u3002'
+      +(r.blockedExcluded?'<br>\u53E6\u6709 '+r.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664\uFF0C\u7121\u6CD5\u79C1\u8A0A\uFF0C\u8ACB\u6539\u6253\u767B\u8A18\u624B\u6A5F\u901A\u77E5\u3002':'')+(r.manualExcluded?'<br>\u53E6\u6709 '+r.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u7121\u6CD5\u79C1\u8A0A\uFF0C\u8ACB\u6539\u6253\u767B\u8A18\u624B\u6A5F\u901A\u77E5\u3002':'')+(r.addressMissingExcluded?'<br>\u53E6\u6709 '+r.addressMissingExcluded+' \u4EBA\u9700\u8981\u63A5\u9001\u4F46\u5730\u5740\u5F85\u88DC\uFF0C\u4E0D\u6703\u901A\u77E5\uFF0C\u8ACB\u5148\u88DC\u5730\u5740\u3002':'')
+      +(r.enoughQuotaEstimate===false?'<br><b style="color:#a3242a">\u6CE8\u610F\uFF1A\u5F85\u901A\u77E5\u4EBA\u6578\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u4F30\u7B97\u5269\u9918\uFF0C\u901A\u77E5\u53EF\u80FD\u7522\u751F\u8CBB\u7528\uFF0C\u9001\u51FA\u6642\u6703\u518D\u8DF3\u78BA\u8A8D\u3002</b>':'')
+      +(r.sample?'<br>\u7BC4\u4F8B\uFF1A<br>'+e(r.sample).replaceAll('\\n','<br>'):'');
+      }catch(err){showMsg(err.message,false);}finally{done();}};
+    pickNotify.onclick=async()=>{
+      if(!pickPreviewData||pickPreviewKey!==previewKeyNow()){
+        showMsg('\u5C1A\u672A\u9810\u89BD\uFF0C\u6216\u6392\u8ECA\u5DF2\u8B8A\u66F4\uFF0C\u8ACB\u5148\u6309\u300C\u9810\u89BD\u5F85\u901A\u77E5\u5BA2\u4EBA\u300D\u78BA\u8A8D\u4EBA\u6578\u8207\u984D\u5EA6',false);return;
+      }
+      const r0=pickPreviewData;
+      if(!confirm('\u78BA\u5B9A\u901A\u77E5\u300C'+tourName()+'\u300D'+legName()+'\u5DF2\u6392\u8ECA\u4E14\u5F85\u901A\u77E5\u7684\u5BA2\u4EBA\uFF1F'
+        +'\\n\u5F85\u901A\u77E5 '+r0.recipientCount+' \u4EBA\uFF0C\u6263 LINE \u984D\u5EA6 '+r0.recipientCount+' \u5247\uFF0C\u672C\u6708\u4F30\u7B97\u5269\u9918 '+r0.lineRemainingEstimate+' \u5247\u3002'
+        +(r0.blockedExcluded?'\\n\u53E6\u6709 '+r0.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664\uFF0C\u4E0D\u6703\u6536\u5230\u79C1\u8A0A\u3002':'')+(r0.manualExcluded?'\\n\u53E6\u6709 '+r0.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u4E0D\u6703\u6536\u5230\u79C1\u8A0A\uFF0C\u9700\u96FB\u8A71\u901A\u77E5\u3002':'')))return;
+      const done=busy(pickNotify,'\u901A\u77E5\u50B3\u9001\u4E2D\u2026');if(!done)return;
+      const sendNotify=extra=>api('POST','/api/admin/pickup/notify',{tour_id:Number(pTour.value),leg:pLeg.value,...extra});
+      const finish=async r=>{
+        pickPreviewData=null;pickPreviewKey='';
+        showMsg('\u63A5\u9001\u901A\u77E5\u5B8C\u6210\uFF1A\u6210\u529F '+r.sent+'\u3001\u5931\u6557 '+r.failed+'\u3001\u5C01\u9396 '+r.blocked
+          +(r.skipped?'\u3001\u7565\u904E\uFF08\u5DF2\u901A\u77E5\uFF09'+r.skipped:'')
+          +(r.blockedExcluded?'\u3001\u53E6\u6709 '+r.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u88AB\u6392\u9664':'')+(r.manualExcluded?'\u3001\u53E6\u6709 '+r.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u8ACB\u6253\u96FB\u8A71\u901A\u77E5':''));
+        tab='pickup';await load(true);
+      };
+      try{await finish(await sendNotify({}));}
+      catch(err){
+        if(err.code==='over_quota'&&err.data){
+          const d=err.data;
+          if(confirm('\u5F85\u901A\u77E5 '+d.recipientCount+' \u4EBA\uFF0C\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u4F30\u7B97\u5269\u9918 '+d.lineRemainingEstimate+' \u5247\uFF0C\u901A\u77E5\u53EF\u80FD\u7522\u751F\u8CBB\u7528\u3002'
+            +(d.blockedExcluded?'\\n\u53E6\u6709 '+d.blockedExcluded+' \u4EBA\u56E0\u5C01\u9396\u5B98\u65B9\u5E33\u865F\u88AB\u6392\u9664\u3002':'')+(d.manualExcluded?'\\n\u53E6\u6709 '+d.manualExcluded+' \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE\uFF0C\u9700\u96FB\u8A71\u901A\u77E5\u3002':'')
+            +'\\n\\n\u78BA\u5B9A\u4ECD\u8981\u901A\u77E5\u55CE\uFF1F')){
+            try{await finish(await sendNotify({confirm_over_quota:true}));}
+            catch(err2){showMsg(err2.message,false);}
+          }else showMsg('\u5DF2\u53D6\u6D88\u901A\u77E5\uFF0C\u6C92\u6709\u6263\u984D\u5EA6',false);
+        }else showMsg(err.message,false);
+      }finally{done();}
+    };
+  }
+  window.draftAssign=id=>{
+    const veh=document.getElementById('veh-'+id),time=document.getElementById('time-'+id);
+    if(!veh||!time)return;
+    const p=D.pickups.find(x=>x.id===id);
+    if(p&&String(p.vehicle_id||'')===String(veh.value||'')&&(p.pickup_time||'')===time.value)delete assignDrafts[id];
+    else assignDrafts[id]={vehicle_id:veh.value,pickup_time:time.value};
+    invalidatePickPreview();
+  };
+  window.editVehicle=id=>{const v=D.vehicles.find(x=>x.id===id);if(!v)return;
+    editingVehicleId=id;
+    const t=D.tours.find(x=>x.id===v.tour_id);
+    vehicleFormTitle.textContent='\u7DE8\u8F2F\u8ECA\u8F1B\uFF1A'+(t?t.title:'')+'\u30FB'+(v.leg==='out'?'\u51FA\u767C\u63A5\u9001':'\u56DE\u7A0B\u63A5\u9001')+'\uFF08\u53EA\u7528\u65BC\u9019\u4E00\u5718\u9019\u4E00\u6BB5\uFF09';
+    vNo.value=v.vehicle_no;vType.value=v.vehicle_type;vPlate.value=v.plate;vSeats.value=v.seats||'';
+    vDriver.value=v.driver_name;vPhone.value=v.driver_phone;tplSel.value='';
+    saveVehicle.textContent='\u5132\u5B58\u8ECA\u8F1B\u4FEE\u6539';
+    modalOnClose=()=>{editingVehicleId=null;const y=window.scrollY;renderPickup();initCounters();requestAnimationFrame(()=>window.scrollTo(0,y));};
+    openEditModal(vehicleFormCard);};
+  window.deleteVehicle=async(id,assignedCount,btn)=>{
+    const v=D.vehicles.find(x=>x.id===id);
+    const warn=assignedCount?('\u9019\u53F0\u8ECA\uFF08'+(v?v.vehicle_no+'\u30FB'+v.plate:'')+'\uFF09\u5DF2\u6392 '+assignedCount+' \u7D44\u5BA2\u4EBA\uFF0C\u522A\u9664\u5F8C\u4ED6\u5011\u6703\u56DE\u5230\u5F85\u6392\u8ECA\uFF0C\u9700\u8981\u91CD\u65B0\u6392\u8ECA\u4E26\u91CD\u65B0\u901A\u77E5\u3002\u78BA\u5B9A\u522A\u9664\uFF1F'):'\u78BA\u5B9A\u522A\u9664\u9019\u53F0\u8ECA'+(v?'\uFF08'+v.vehicle_no+'\u30FB'+v.plate+'\uFF09':'')+'\uFF1F\u53EA\u6703\u522A\u9019\u4E00\u5718\u9019\u4E00\u6BB5\u7684\u8ECA\uFF0C\u4E0D\u5F71\u97FF\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C\u3002';
+    if(!confirm(warn))return;
+    const done=busy(btn,'\u522A\u9664\u4E2D\u2026');if(!done)return;
+    try{const r=await api('DELETE','/api/admin/vehicles/'+id);
+      D.pickups.forEach(p=>{if(p.vehicle_id===id){p.vehicle_id=null;p.status='pending';p.notified_at=null;p.acknowledged_at=null;delete assignDrafts[p.id];}});
+      invalidatePickPreview();
+      showMsg('\u8ECA\u8F1B\u5DF2\u522A\u9664'+(r.unassigned?'\uFF0C'+r.unassigned+' \u7D44\u5BA2\u4EBA\u56DE\u5230\u5F85\u6392\u8ECA':''));
+      tab='pickup';await load(true);}
+    catch(err){showMsg(err.message,false);}finally{done();}};
+  window.assignPickup=async(id,btn)=>{
+    const vehEl=document.getElementById('veh-'+id),timeEl=document.getElementById('time-'+id);
+    if(!vehEl||!timeEl)return;
+    const vehicle_id=vehEl.value,pickup_time=timeEl.value;
+    const p=D.pickups.find(x=>x.id===id);
+    if(p&&p.status==='assigned'&&!vehicle_id){
+      if(!confirm('\u628A\u300C'+p.real_name+'\u300D\u6539\u56DE\u5F85\u6392\u8ECA\uFF1F\u76EE\u524D\u6392\u7684\u8ECA\u8F1B\u8207\u6642\u9593\u6703\u53D6\u6D88\uFF0C\u4E4B\u5F8C\u8981\u91CD\u65B0\u6392\u8ECA\u4E26\u91CD\u65B0\u901A\u77E5\u5BA2\u4EBA\u3002\u78BA\u5B9A\u55CE\uFF1F'))return;
+    }
+    const done=busy(btn,'\u5132\u5B58\u4E2D\u2026');if(!done)return;
+    const applyLocal=()=>{
+      if(p){
+        const changed=String(p.vehicle_id||'')!==String(vehicle_id||'')||(p.pickup_time||'')!==pickup_time;
+        p.vehicle_id=vehicle_id?Number(vehicle_id):null;
+        p.pickup_time=pickup_time||null;
+        p.status=vehicle_id?'assigned':'pending';
+        if(changed){p.notified_at=null;p.acknowledged_at=null;}
+      }
+      delete assignDrafts[id];
+      invalidatePickPreview();
+      if(window.__redrawPickup)window.__redrawPickup();
+    };
+    try{const r=await api('PUT','/api/admin/pickups/'+id+'/assign',{vehicle_id:vehicle_id?Number(vehicle_id):null,pickup_time});
+      applyLocal();
+      showMsg(r.warning||'\u6392\u8ECA\u5DF2\u5132\u5B58\uFF0C\u5BA2\u4EBA\u5217\u5165\u5F85\u901A\u77E5\uFF08\u5176\u4ED6\u5217\u672A\u5132\u5B58\u7684\u4FEE\u6539\u9084\u5728\uFF09');}
+    catch(err){
+      if(err.message.includes('\u8D85\u904E\u5EA7\u4F4D')&&confirm(err.message+'\\n\u4ECD\u8981\u9019\u6A23\u6392\u55CE\uFF1F')){
+        try{await api('PUT','/api/admin/pickups/'+id+'/assign',{vehicle_id:Number(vehicle_id),pickup_time,confirm_over_capacity:true});
+          applyLocal();
+          showMsg('\u5DF2\u78BA\u8A8D\u8D85\u8F09\u6392\u8ECA\uFF0C\u8ACB\u52D9\u5FC5\u518D\u78BA\u8A8D\u884C\u674E\u7A7A\u9593');}
+        catch(err2){showMsg(err2.message,false);}
+      }else showMsg(err.message,false);
+    }finally{done();}};
+
+  function renderDrivers(){
+    panel.innerHTML='<div class="card" id="tplFormCard"><h2>\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C</h2><input type="hidden" id="tplId">'
+    +'<div class="row"><div><label>\u53F8\u6A5F\u59D3\u540D</label><input id="tplName" maxlength="80"></div><div><label>\u53F8\u6A5F\u96FB\u8A71</label><input id="tplPhone" maxlength="40"></div></div>'
+    +'<div class="row"><div><label>\u5E38\u7528\u8ECA\u578B\uFF08\u81EA\u7531\u8F38\u5165\uFF09</label><input id="tplType" maxlength="80"></div><div><label>\u5E38\u7528\u8ECA\u724C</label><input id="tplPlate" maxlength="30"></div></div>'
+    +'<div class="row"><div><label>\u5EA7\u4F4D\u6578</label><input id="tplSeats" type="number" min="1" max="100"></div><div><label>\u5099\u8A3B</label><input id="tplNote" maxlength="500"></div></div>'
+    +'<button class="btn" id="saveTpl">\u5132\u5B58\u7BC4\u672C</button><p class="muted">\u96FB\u8A71\u6216\u8ECA\u724C\u91CD\u8907\u6703\u63D0\u9192\u3002\u6539\u7BC4\u672C\u4E0D\u5F71\u97FF\u5DF2\u6392\u8ECA\u5718\uFF1B\u5957\u7528\u6642\u8907\u88FD\u4E00\u4EFD\u5230\u8A72\u5718\u3002</p></div>'
+    +D.driverTemplates.map(t=>'<div class="card" style="'+(t.active?'':'opacity:.55')+'"><b>'+e(t.name)+'</b> <span class="badge">'+e(t.vehicle_type)+'</span> <span class="badge">'+e(t.plate)+'</span>'
+      +'<div class="muted">'+e(t.phone)+(t.seats?'\u30FB'+t.seats+' \u5EA7':'')+'\u30FB'+(t.active?'\u4F7F\u7528\u4E2D':'\u5DF2\u505C\u7528')+'<br>'+e(t.note)+'</div>'
+      +'<button class="btn small alt" onclick="editTpl('+t.id+')">\u7DE8\u8F2F</button> <button class="btn small" onclick="toggleTpl('+t.id+','+(t.active?'false':'true')+',this)">'+(t.active?'\u505C\u7528':'\u91CD\u65B0\u555F\u7528')+'</button></div>').join('');
+    saveTpl.onclick=async()=>{const done=busy(saveTpl);if(!done)return;
+      const body={name:tplName.value,phone:tplPhone.value,vehicle_type:tplType.value,plate:tplPlate.value,seats:tplSeats.value?Number(tplSeats.value):null,note:tplNote.value};
+      const send=b=>tplId.value?api('PUT','/api/admin/driver-templates/'+tplId.value,b):api('POST','/api/admin/driver-templates',b);
+      try{await send(body);
+      closeEditModal(true,true);showMsg('\u53F8\u6A5F\u7BC4\u672C\u5DF2\u5132\u5B58');tab='drivers';await load(true);}
+      catch(err){
+        if(err.message.includes('\u91CD\u8907')&&confirm(err.message+'\\n\u78BA\u5B9A\u4ECD\u8981\u5132\u5B58\u55CE\uFF1F')){
+          try{await send({...body,force:true});
+            closeEditModal(true,true);showMsg('\u53F8\u6A5F\u7BC4\u672C\u5DF2\u5132\u5B58');tab='drivers';await load(true);}
+          catch(err2){showMsg(err2.message,false);}
+        }else showMsg(err.message,false);
+      }finally{done();}};
+  }
+  window.editTpl=id=>{const t=D.driverTemplates.find(x=>x.id===id);tplId.value=t.id;tplName.value=t.name;tplPhone.value=t.phone;tplType.value=t.vehicle_type;tplPlate.value=t.plate;tplSeats.value=t.seats||'';tplNote.value=t.note;openEditModal(tplFormCard);};
+  window.toggleTpl=async(id,active,btn)=>{const t=D.driverTemplates.find(x=>x.id===id);
+    if(!active&&!confirm('\u505C\u7528\u5E38\u7528\u53F8\u6A5F\u300C'+(t?t.name:'')+'\u300D\uFF1F\u505C\u7528\u5F8C\u6392\u8ECA\u6642\u4E0D\u80FD\u518D\u5957\u7528\u9019\u500B\u7BC4\u672C\uFF0C\u5DF2\u6392\u597D\u7684\u8ECA\u4E0D\u53D7\u5F71\u97FF\u3002'))return;
+    const done=busy(btn,active?'\u555F\u7528\u4E2D\u2026':'\u505C\u7528\u4E2D\u2026');if(!done)return;
+    try{await api('PUT','/api/admin/driver-templates/'+id,{active});showMsg(active?'\u53F8\u6A5F\u7BC4\u672C\u5DF2\u91CD\u65B0\u555F\u7528':'\u53F8\u6A5F\u7BC4\u672C\u5DF2\u505C\u7528');tab='drivers';await load(true);}
+    catch(err){showMsg(err.message,false);}finally{done();}};
+
+  function renderFields(){
+    const SYSTEM_KEYS=['tour_ids','real_name','phone','people','passport_status','passport_expiry','taiwan_permit_status','taiwan_permit_expiry'];
+    panel.innerHTML='<div class="card"><h2>\u767B\u8A18\u8868\u55AE\u6B04\u4F4D</h2><p class="muted">\u7CFB\u7D71\u6B04\u4F4D\uFF08\u5718\u5225\u3001\u59D3\u540D\u3001\u624B\u6A5F\u3001\u4EBA\u6578\u3001\u8B77\u7167\uFF0F\u53F0\u80DE\u8B49\uFF09\u53EA\u80FD\u6539\u986F\u793A\u540D\u7A31\uFF0C\u6392\u5E8F\u3001\u5FC5\u586B\u3001\u986F\u793A\u3001\u985E\u578B\u8207\u9078\u9805\u5DF2\u9396\u5B9A\uFF0C\u907F\u514D\u6539\u58DE\u767B\u8A18\u8207\u8B49\u4EF6\u5224\u65B7\u3002\u5176\u4ED6\u6B04\u4F4D\u53EF\u65B0\u589E\u3001\u6539\u540D\u3001\u5FC5\u586B\u3001\u6392\u5E8F\u3001\u9078\u9805\u3001\u986F\u793A/\u96B1\u85CF\u3002\u96B1\u85CF\u4E0D\u522A\u820A\u8CC7\u6599\u3002</p>'
+    +'<div class="row"><div><label>\u65B0\u6B04\u4F4D\u4EE3\u865F\uFF08\u82F1\u6587\u5C0F\u5BEB\uFF09</label><input id="newKey" maxlength="60" placeholder="meal_note"></div><div><label>\u986F\u793A\u540D\u7A31</label><input id="newLabel" maxlength="100" placeholder="\u9910\u98DF\u5099\u8A3B"></div></div>'
+    +'<div class="row"><div><label>\u985E\u578B</label><select id="newType"><option value="text">\u77ED\u6587\u5B57</option><option value="textarea">\u9577\u6587\u5B57</option><option value="select">\u55AE\u9078</option><option value="multiselect">\u8907\u9078</option><option value="number">\u6578\u5B57</option><option value="date">\u65E5\u671F</option></select></div>'
+    +'<div><label>\u9078\u9805\uFF08\u9017\u865F\u5206\u9694\uFF09</label><input id="newOptions" maxlength="1000"></div></div>'
+    +'<label><input id="newRequired" type="checkbox" style="width:24px;height:24px"> \u5FC5\u586B</label><button class="btn" id="addField">\u65B0\u589E\u6B04\u4F4D</button> '
+    +'<button class="btn gold" id="snapshot">\u5132\u5B58\u76EE\u524D\u7248\u672C</button></div>'
+    +'<div class="tablewrap"><table><thead><tr><th>\u6392\u5E8F</th><th>\u6B04\u4F4D</th><th>\u985E\u578B</th><th>\u5FC5\u586B</th><th>\u986F\u793A</th><th>\u64CD\u4F5C</th></tr></thead><tbody>'
+    +D.formFields.map(f=>{const sys=SYSTEM_KEYS.includes(f.field_key)||f.is_core;
+      return '<tr><td><input id="sort-'+f.id+'" type="number" value="'+f.sort_order+'" style="width:80px" '+(sys?'disabled title="\u7CFB\u7D71\u6B04\u4F4D\u6392\u5E8F\u5DF2\u9396\u5B9A"':'')+'></td>'
+      +'<td><input id="label-'+f.id+'" maxlength="100" value="'+e(f.label)+'"><div class="muted">'+e(f.field_key)+(sys?'\u30FB<span class="badge red">\u7CFB\u7D71\u6B04\u4F4D\uFF08\u53EA\u80FD\u6539\u986F\u793A\u540D\u7A31\uFF09</span>':'')+'</div>'
+      +((f.type==='select'||f.type==='multiselect')?'<label>\u9078\u9805\uFF08\u9017\u865F\u5206\u9694\uFF09</label><input id="options-'+f.id+'" maxlength="1000" value="'+e((JSON.parse(f.options_json||'[]')).join(','))+'" '+(sys?'disabled title="\u7CFB\u7D71\u6B04\u4F4D\u9078\u9805\u4E0D\u53EF\u4FEE\u6539"':'')+'>':'')+'</td><td>'+e(f.type)+(sys?'<div class="muted">\u985E\u578B\u5DF2\u9396\u5B9A</div>':'')+'</td>'
+      +'<td><input id="req-'+f.id+'" type="checkbox" '+(f.required?'checked':'')+' '+(sys?'disabled title="\u7CFB\u7D71\u6B04\u4F4D\u5FC5\u586B\u5DF2\u9396\u5B9A"':'')+' style="width:24px;height:24px"></td>'
+      +'<td><input id="vis-'+f.id+'" type="checkbox" '+(f.visible?'checked':'')+' '+(sys?'disabled title="\u7CFB\u7D71\u6B04\u4F4D\u4E0D\u53EF\u96B1\u85CF"':'')+' style="width:24px;height:24px"></td>'
+      +'<td><button class="btn small" onclick="saveField('+f.id+',this)">\u5132\u5B58</button> '+(sys?'':'<button class="btn small alt" onclick="hideField('+f.id+',this)">\u96B1\u85CF</button>')+'</td></tr>';}).join('')
+    +'</tbody></table></div><div class="card"><h3>\u8868\u55AE\u7248\u672C</h3>'
+    +(D.formVersions.map(v=>'<p>\u7248\u672C '+v.version_no+'\u30FB'+e(fmtTime(v.created_at))+' '+e(v.note)+' <button class="btn small alt" onclick="restoreVersion('+v.id+',this)">\u9084\u539F\u6B64\u7248</button></p>').join('')||'<p class="muted">\u5C1A\u7121\u7248\u672C\u5FEB\u7167</p>')+'</div>';
+    addField.onclick=async()=>{const done=busy(addField,'\u65B0\u589E\u4E2D\u2026');if(!done)return;
+      try{await api('POST','/api/admin/form-fields',{field_key:newKey.value,label:newLabel.value,type:newType.value,
+      required:newRequired.checked,options:newOptions.value.split(',').map(s=>s.trim()).filter(Boolean)});showMsg('\u6B04\u4F4D\u5DF2\u65B0\u589E');tab='fields';await load(true);}catch(err){showMsg(err.message,false);}finally{done();}};
+    snapshot.onclick=async()=>{const done=busy(snapshot,'\u5132\u5B58\u4E2D\u2026');if(!done)return;
+      try{await api('POST','/api/admin/form-versions',{note:'\u5F8C\u53F0\u624B\u52D5\u5FEB\u7167'});showMsg('\u8868\u55AE\u7248\u672C\u5DF2\u5132\u5B58');tab='fields';await load(true);}catch(err){showMsg(err.message,false);}finally{done();}};
+  }
+  window.saveField=async(id,btn)=>{
+    const SYSTEM_KEYS=['tour_ids','real_name','phone','people','passport_status','passport_expiry','taiwan_permit_status','taiwan_permit_expiry'];
+    const f=D.formFields.find(x=>x.id===id);
+    const sys=f&&(SYSTEM_KEYS.includes(f.field_key)||f.is_core);
+    const optEl=document.getElementById('options-'+id);
+    const body=sys
+      ?{label:document.getElementById('label-'+id).value}
+      :{label:document.getElementById('label-'+id).value,
+        sort_order:Number(document.getElementById('sort-'+id).value),required:document.getElementById('req-'+id).checked,
+        visible:document.getElementById('vis-'+id).checked};
+    if(!sys&&optEl)body.options=optEl.value.split(',').map(x=>x.trim()).filter(Boolean);
+    const done=busy(btn);if(!done)return;
+    // Capture other rows' unsaved edits so re-sorting does not wipe them.
+    const stash={};
+    D.formFields.forEach(x=>{
+      const g=k=>document.getElementById(k+'-'+x.id);
+      stash[x.id]={label:g('label')?g('label').value:undefined,sort:g('sort')?g('sort').value:undefined,
+        req:g('req')?g('req').checked:undefined,vis:g('vis')?g('vis').checked:undefined,
+        options:g('options')?g('options').value:undefined};
+    });
+    try{await api('PUT','/api/admin/form-fields/'+id,body);
+      if(f){f.label=body.label;if(!sys)f.sort_order=body.sort_order;
+        if(!sys){f.required=body.required?1:0;f.visible=body.visible?1:0;if(body.options)f.options_json=JSON.stringify(body.options);}}
+      D.formFields.sort((x,y)=>(x.sort_order-y.sort_order)||(x.id-y.id));
+      const y=window.scrollY;renderFields();initCounters();
+      D.formFields.forEach(x=>{const st=stash[x.id];if(!st)return;
+        const set=(k,v,chk)=>{const el=document.getElementById(k+'-'+x.id);if(!el||v===undefined)return;if(chk)el.checked=v;else el.value=v;};
+        set('label',st.label);set('sort',st.sort);set('req',st.req,true);set('vis',st.vis,true);set('options',st.options);
+      });
+      requestAnimationFrame(()=>window.scrollTo(0,y));
+      showMsg('\u6B04\u4F4D\u5DF2\u66F4\u65B0\uFF0C\u5217\u8868\u5DF2\u4F9D\u65B0\u6392\u5E8F\u6392\u5217\uFF08\u5176\u4ED6\u5217\u672A\u5132\u5B58\u7684\u4FEE\u6539\u9084\u5728\uFF09');
+    }catch(err){showMsg(err.message,false);}finally{done();}};
+  window.hideField=async(id,btn)=>{
+    const f=D.formFields.find(x=>x.id===id);
+    if(!confirm('\u96B1\u85CF\u6B04\u4F4D\u300C'+(f?f.label:'')+'\u300D\uFF1F\u5BA2\u4EBA\u767B\u8A18\u8868\u55AE\u5C07\u4E0D\u518D\u986F\u793A\u9019\u4E00\u6B04\uFF0C\u820A\u767B\u8A18\u8CC7\u6599\u4FDD\u7559\uFF0C\u4E4B\u5F8C\u53EF\u518D\u52FE\u9078\u986F\u793A\u3002'))return;
+    const done=busy(btn,'\u96B1\u85CF\u4E2D\u2026');if(!done)return;
+    try{await api('DELETE','/api/admin/form-fields/'+id);
+      if(f)f.visible=0;
+      const y=window.scrollY;renderFields();initCounters();requestAnimationFrame(()=>window.scrollTo(0,y));
+      showMsg('\u6B04\u4F4D\u5DF2\u96B1\u85CF\uFF0C\u820A\u8CC7\u6599\u4FDD\u7559');}
+    catch(err){showMsg(err.message,false);}finally{done();}};
+  window.restoreVersion=async(id,btn)=>{if(!confirm('\u9084\u539F\u8868\u55AE\u6B04\u4F4D\u5230\u6B64\u7248\u672C\uFF1F\u5DF2\u767B\u8A18\u7684\u820A\u8CC7\u6599\u4E0D\u6703\u522A\u9664\u3002'))return;
+    const done=busy(btn,'\u9084\u539F\u4E2D\u2026');if(!done)return;
+    try{await api('POST','/api/admin/form-versions/'+id+'/restore',{});showMsg('\u8868\u55AE\u5DF2\u9084\u539F');tab='fields';await load(true);}
+    catch(err){showMsg(err.message,false);}finally{done();}};
+
+  function renderExport(){
+    panel.innerHTML='<div class="card"><h2>\u532F\u51FA\u8207\u5099\u4EFD</h2>'
+    +'<h3>\u532F\u51FA Excel\uFF08\u5B8C\u6574\u540D\u55AE\uFF09</h3><p class="muted">\u52FE\u9078\u8981\u532F\u51FA\u7684\u5718\u5225\uFF08\u53EF\u53EA\u52FE\u4E00\u5718\uFF0C\u4E5F\u53EF\u591A\u9078\uFF09\uFF0C\u6BCF\u5718\u4E00\u5F35\u5DE5\u4F5C\u8868\uFF08\u8868\u540D=\u5718\u540D\uFF09\uFF0C\u6700\u5F8C\u52A0\u4E00\u5F35\u300C\u63A5\u9001\u7E3D\u8868\u300D\uFF08\u53EA\u542B\u52FE\u9078\u5718\u5225\uFF09\u3002\u4E00\u4F4D\u65C5\u5BA2\u4E00\u5217\uFF0C\u542B\u540C\u884C\u8005\u3001\u8B77\u7167\uFF0F\u53F0\u80DE\u8B49\u865F\u78BC\u8207\u624B\u52D5\u767B\u8A18\u6A19\u793A\uFF0C\u6A19\u984C\u5728\u7B2C\u4E00\u5217\u53EF\u76F4\u63A5\u7BE9\u9078\u6392\u5E8F\uFF0C\u624B\u6A5F\u8207\u8B49\u4EF6\u865F\u78BC\u70BA\u6587\u5B57\u683C\u5F0F\u3002\u6A94\u6848\u542B\u8B49\u4EF6\u865F\u78BC\uFF0C\u5C6C\u65BC\u654F\u611F\u8CC7\u6599\uFF0C\u4E0D\u8981\u96A8\u4FBF\u8F49\u50B3\u3002</p>'
+    +'<p><button class="btn alt small" type="button" id="excelSelectAll">\u5168\u9078</button> <button class="btn alt small" type="button" id="excelSelectNone">\u53D6\u6D88\u5168\u9078</button></p>'
+    +D.tours.map(t=>{const regs=D.registrations.filter(r=>r.tour_id===t.id);
+        const people=regs.reduce((a,r)=>a+(r.people||0),0);
+        return '<label style="font-weight:700"><input type="checkbox" class="excelTourCheck" value="'+t.id+'" style="width:26px;height:26px"> '
+          +e(t.title)+(t.departure_date?'\uFF08'+e(t.departure_date)+' \u51FA\u767C\uFF09':'\uFF08\u672A\u5B9A\u65E5\u671F\uFF09')
+          +'\u30FB\u767B\u8A18 '+regs.length+' \u7D44\uFF0F'+people+' \u4EBA</label>';}).join('')
+    +'<p><button class="btn gold" type="button" id="excelDownload">\u532F\u51FA Excel\uFF08\u52FE\u9078\u5718\u5225\uFF09</button></p>'
+    +'<p><a class="btn" href="/api/admin/export.csv?type=registrations">\u532F\u51FA\u767B\u8A18\u540D\u55AE CSV</a></p>'
+    +'<p><a class="btn gold" href="/api/admin/export.csv?type=pickups">\u532F\u51FA\u63A5\u9001\u6E05\u55AE CSV</a></p>'
+    +(D.user.role==='owner'?'<p><a class="btn alt" href="/api/admin/export.json">\u532F\u51FA\u5B8C\u6574 JSON\uFF08\u53EA\u9650 owner\uFF09</a></p>':'<p class="muted">\u5B8C\u6574 JSON \u532F\u51FA\u53EA\u9650\u4F7F\u7528\u8005 owner\u3002</p>')
+    +'<div class="warnbox">D1 Time Travel \u9700\u90E8\u7F72\u5F8C\u5728 Cloudflare \u78BA\u8A8D\uFF1B\u6BCF\u65E5\u52A0\u5BC6\u532F\u51FA\u5230 Google Drive \u5C1A\u672A\u4E32\u63A5\uFF0C\u4E0D\u8981\u628A\u76EE\u524D\u532F\u51FA\u7576\u6210\u81EA\u52D5\u5099\u4EFD\u5DF2\u5B8C\u6210\u3002</div></div>';
+    document.getElementById('excelSelectAll').onclick=()=>document.querySelectorAll('.excelTourCheck').forEach(c=>c.checked=true);
+    document.getElementById('excelSelectNone').onclick=()=>document.querySelectorAll('.excelTourCheck').forEach(c=>c.checked=false);
+    document.getElementById('excelDownload').onclick=()=>{
+      const ids=[...document.querySelectorAll('.excelTourCheck:checked')].map(c=>c.value);
+      if(!ids.length){showMsg('\u8ACB\u5148\u52FE\u9078\u8981\u532F\u51FA\u7684\u5718\u5225\uFF08\u4F8B\u5982\u53EA\u52FE A \u5718\uFF0C\u5C31\u53EA\u8F38\u51FA A \u5718\u540D\u55AE\uFF09',false);return;}
+      location.href='/api/admin/export.xlsx?tour_ids='+encodeURIComponent(ids.join(','));
+    };
+  }
+
+  function b64ToBytes(s){const pad='='.repeat((4-s.length%4)%4);const bin=atob((s+pad).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(bin,c=>c.charCodeAt(0));}
+  async function pushRegistration(){
+    if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)) return null;
+    return await navigator.serviceWorker.register('/sw.js',{scope:'/'});
+  }
+  function setPushSummary(t){const el=document.getElementById('pushSummary');if(el)el.textContent=t;}
+  async function refreshPushStatus(){
+    const el=document.getElementById('pushStatus'); if(!el) return;
+    try{
+      const cfg=await api('GET','/api/admin/push/config');
+      if(!cfg.configured){el.textContent='\u63A8\u64AD\u91D1\u9470\u5C1A\u672A\u8A2D\u5B9A\uFF0C\u8ACB\u5148\u5728\u96FB\u8166\u57F7\u884C setup-vapid \u8173\u672C\u5F8C\u518D\u958B\u555F\u3002';setPushSummary('\u5C1A\u672A\u8A2D\u5B9A');return;}
+      const reg=await pushRegistration();
+      if(!reg){el.textContent='\u9019\u53F0\u88DD\u7F6E\u7684\u700F\u89BD\u5668\u4E0D\u652F\u63F4 PWA \u63A8\u64AD\uFF0C\u8ACB\u7528 Chrome \u958B\u5F8C\u53F0\u3002';setPushSummary('\u4E0D\u652F\u63F4');return;}
+      const sub=await reg.pushManager.getSubscription();
+      if(sub){try{const st=await api('POST','/api/admin/push/status',{endpoint:sub.endpoint});
+        if(st.subscribed&&Array.isArray(st.events))document.querySelectorAll('.pushEvent').forEach(x=>x.checked=st.events.includes(x.value));}catch(_){}}
+      document.getElementById('pushEnable').textContent=sub?'\u901A\u77E5\u5DF2\u958B\u555F\uFF08\u91CD\u65B0\u8A02\u95B1\uFF09':'\u958B\u555F\u9019\u53F0\u88DD\u7F6E\u901A\u77E5';
+      el.textContent=sub?('\u9019\u53F0\u88DD\u7F6E\u5DF2\u958B\u555F\u901A\u77E5\uFF08\u4F60\u7684\u5E33\u865F\u5171 '+cfg.subscriptions+' \u53F0\u88DD\u7F6E\u8A02\u95B1\uFF09\u3002')
+        :(Notification.permission==='denied'?'\u901A\u77E5\u6B0A\u9650\u5DF2\u88AB\u5C01\u9396\uFF0C\u8ACB\u5230\u700F\u89BD\u5668\u7DB2\u7AD9\u8A2D\u5B9A\u5141\u8A31\u901A\u77E5\u5F8C\u518D\u6309\u958B\u555F\u3002':'\u9019\u53F0\u88DD\u7F6E\u5C1A\u672A\u958B\u555F\u901A\u77E5\u3002');
+      setPushSummary(sub?'\u9019\u53F0\u88DD\u7F6E\u5DF2\u958B\u555F':'\u9019\u53F0\u88DD\u7F6E\u672A\u958B\u555F');
+    }catch(err){el.textContent='\u901A\u77E5\u72C0\u614B\u6AA2\u67E5\u5931\u6557\uFF1A'+err.message;setPushSummary('\u6AA2\u67E5\u5931\u6557');}
+  }
+  async function enablePush(){
+    try{
+      const cfg=await api('GET','/api/admin/push/config');
+      if(!cfg.configured) throw new Error('\u63A8\u64AD\u91D1\u9470\u5C1A\u672A\u8A2D\u5B9A\uFF0C\u8ACB\u5148\u57F7\u884C setup-vapid \u8173\u672C');
+      const reg=await pushRegistration();
+      if(!reg) throw new Error('\u9019\u53F0\u88DD\u7F6E\u7684\u700F\u89BD\u5668\u4E0D\u652F\u63F4 PWA \u63A8\u64AD\uFF0C\u8ACB\u7528 Chrome');
+      const permission=await Notification.requestPermission();
+      if(permission!=='granted') throw new Error('\u901A\u77E5\u6B0A\u9650\u672A\u5141\u8A31\uFF0C\u8ACB\u5728\u700F\u89BD\u5668\u8A2D\u5B9A\u5141\u8A31\u5F8C\u518D\u8A66');
+      let sub=await reg.pushManager.getSubscription();
+      if(!sub) sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64ToBytes(cfg.vapidPublicKey)});
+      const events=[...document.querySelectorAll('.pushEvent:checked')].map(x=>x.value);
+      await api('POST','/api/admin/push/subscribe',{subscription:sub.toJSON(),events,device_id:deviceId()});
+      document.getElementById('pushMsg').innerHTML='<div class="okbox">\u9019\u53F0\u88DD\u7F6E\u901A\u77E5\u5DF2\u958B\u555F</div>'; await refreshPushStatus();
+    }catch(err){document.getElementById('pushMsg').innerHTML='<div class="err">'+e(err.message)+'</div>';}
+  }
+  let pushEventTimer=null;
+  document.querySelectorAll('.pushEvent').forEach(x=>x.addEventListener('change',()=>{
+    clearTimeout(pushEventTimer);
+    pushEventTimer=setTimeout(async()=>{
+      const msgEl=document.getElementById('pushMsg');
+      try{
+        const reg=await pushRegistration();
+        const sub=reg&&await reg.pushManager.getSubscription();
+        if(!sub){msgEl.innerHTML='<div class="warnbox">\u9019\u53F0\u88DD\u7F6E\u5C1A\u672A\u958B\u555F\u901A\u77E5\uFF0C\u52FE\u9078\u6703\u5728\u6309\u300C\u958B\u555F\u9019\u53F0\u88DD\u7F6E\u901A\u77E5\u300D\u6642\u4E00\u8D77\u5957\u7528\u3002</div>';return;}
+        const events=[...document.querySelectorAll('.pushEvent:checked')].map(v=>v.value);
+        await api('POST','/api/admin/push/subscribe',{subscription:sub.toJSON(),events,device_id:deviceId()});
+        msgEl.innerHTML='<div class="okbox">\u901A\u77E5\u4E8B\u4EF6\u8A2D\u5B9A\u5DF2\u5132\u5B58</div>';
+      }catch(err){
+        msgEl.innerHTML='<div class="err">\u901A\u77E5\u4E8B\u4EF6\u5132\u5B58\u5931\u6557\uFF1A'+e(err.message)+'\uFF08\u5DF2\u91CD\u65B0\u8F09\u5165\u76EE\u524D\u8A2D\u5B9A\uFF09</div>';
+        refreshPushStatus();
+      }
+    },400);
+  }));
+  document.addEventListener('click',async e=>{
+    if(e.target.id==='pushEnable'){e.target.disabled=true;document.getElementById('pushMsg').innerHTML='<div class="okbox">\u958B\u555F\u901A\u77E5\u4E2D\u2026</div>';enablePush().finally(()=>{e.target.disabled=false;});}
+    if(e.target.id==='pushTest'){
+      e.target.disabled=true;document.getElementById('pushMsg').innerHTML='<div class="okbox">\u6E2C\u8A66\u901A\u77E5\u50B3\u9001\u4E2D\u2026</div>';try{const r=await api('POST','/api/admin/push/test',{});document.getElementById('pushMsg').innerHTML='<div class="okbox">\u6E2C\u8A66\u901A\u77E5\u5DF2\u9001\u51FA '+r.sent+' \u53F0'+(r.failed?'\uFF0C\u5931\u6557 '+r.failed+' \u53F0':'')+'</div>';}
+      catch(err){document.getElementById('pushMsg').innerHTML='<div class="err">'+e(err.message)+'</div>';}finally{e.target.disabled=false;}
+    }
+    if(e.target.id==='pushDisable'){
+      const done=busy(e.target,'\u95DC\u9589\u4E2D\u2026');if(!done)return;
+      try{
+        const reg=await pushRegistration(); const sub=reg&&await reg.pushManager.getSubscription();
+        if(sub){await api('POST','/api/admin/push/unsubscribe',{endpoint:sub.endpoint});await sub.unsubscribe();}
+        document.getElementById('pushMsg').innerHTML='<div class="okbox">\u9019\u53F0\u88DD\u7F6E\u901A\u77E5\u5DF2\u95DC\u9589</div>'; await refreshPushStatus();
+      }catch(err){showMsg(err.message,false);}finally{done();}
+    }
+  });
+
+  let pendingUpdateVersion=null;
+  async function checkUpdate(){
+    const box=document.getElementById('updateResult'); if(!box) return;
+    const applyBtn=document.getElementById('updateApply');
+    box.textContent='\u6AA2\u67E5\u66F4\u65B0\u4E2D\u2026'; applyBtn.style.display='none'; pendingUpdateVersion=null;
+    try{
+      const r=await api('GET','/api/admin/update/check');
+      if(r.updateAvailable){
+        pendingUpdateVersion=r.latestVersion;
+        box.innerHTML='\u6709\u65B0\u7248 <b>v'+e(r.latestVersion)+'</b>\uFF08\u76EE\u524D v'+e(r.currentVersion)+'\uFF09'
+          +(r.releasedAt?'<br>\u767C\u5E03\u6642\u9593\uFF1A'+e(r.releasedAt):'')
+          +'<br>\u66F4\u65B0\u5167\u5BB9\uFF1A'+e(r.changelog||'\uFF08\u7121\u8AAA\u660E\uFF09').replaceAll('\\n','<br>')
+          +((r.configured.apiToken&&r.configured.accountId&&r.configured.databaseId)?''
+            :'<br><b>\u5C1A\u672A\u5B8C\u6210\u4E00\u6B21\u6027\u8A2D\u5B9A\uFF08CF_API_TOKEN\uFF0FCF_ACCOUNT_ID\uFF09\uFF0C\u8A2D\u5B9A\u5F8C\u624D\u80FD\u6309\u7ACB\u5373\u66F4\u65B0\u3002</b>');
+        applyBtn.textContent='\u7ACB\u5373\u66F4\u65B0\u5230 v'+r.latestVersion;
+        applyBtn.style.display='';
+      }else{
+        box.textContent='\u5DF2\u662F\u6700\u65B0\u7248\u672C v'+r.currentVersion+'\uFF0C\u4E0D\u9700\u66F4\u65B0\u3002';
+      }
+    }catch(err){box.innerHTML='<span class="err">'+e(err.message)+'</span>';}
+  }
+  async function applyUpdate(){
+    if(!pendingUpdateVersion) return;
+    if(!confirm('\u78BA\u5B9A\u7ACB\u5373\u66F4\u65B0\u5230 v'+pendingUpdateVersion+'\uFF1F\\n\u66F4\u65B0\u4E2D\u5F8C\u53F0\u77ED\u66AB\u4E0D\u53EF\u7528\uFF08\u7D04\u6578\u5341\u79D2\uFF09\uFF0C\u5BA2\u4EBA\u540D\u55AE\u3001\u767B\u8A18\u3001\u63A5\u9001\u3001\u5BC6\u78BC\u8207\u8A2D\u5B9A\u90FD\u4E0D\u53D7\u5F71\u97FF\u3002\\n\u82E5\u66F4\u65B0\u5931\u6557\u6703\u4FDD\u7559\u820A\u7248\uFF0C\u4E0D\u6703\u5F04\u58DE\u73FE\u6709\u7CFB\u7D71\u3002')) return;
+    const box=document.getElementById('updateResult');
+    const applyBtn=document.getElementById('updateApply');
+    applyBtn.disabled=true; box.textContent='\u66F4\u65B0\u4E2D\uFF0C\u8ACB\u4E0D\u8981\u95DC\u9589\u9801\u9762\u2026';
+    try{
+      const r=await api('POST','/api/admin/update/apply',{version:pendingUpdateVersion});
+      box.innerHTML='\u5DF2\u66F4\u65B0\u5230 <b>v'+e(r.toVersion)+'</b>\u3002\u8ACB\u91CD\u65B0\u6574\u7406\u9801\u9762\u78BA\u8A8D\u9801\u9996\u7248\u672C\u865F\u3002 <button class="btn small gold" type="button" onclick="location.reload()">\u91CD\u65B0\u6574\u7406</button>';
+      showMsg('\u7DDA\u4E0A\u66F4\u65B0\u5B8C\u6210\uFF1Av'+r.fromVersion+' \u2192 v'+r.toVersion);
+      pendingUpdateVersion=null; applyBtn.style.display='none';
+    }catch(err){
+      box.innerHTML='<span class="err">'+e(err.message)+'</span>';
+      showMsg(err.message,false);
+    }finally{applyBtn.disabled=false;}
+  }
+  document.addEventListener('click',async e=>{
+    if(e.target.id==='updateCheck'){const done=busy(e.target,'\u6AA2\u67E5\u4E2D\u2026');if(!done)return;try{await checkUpdate();}finally{done();}}
+    if(e.target.id==='updateApply') applyUpdate();
+  });
+  refreshPushStatus();
+  syncTabs();
+  load().catch(()=>{});
+  </script>`;
+  return layout("\u7BA1\u7406\u5F8C\u53F0", body, { wide: true, head: '<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#8f1d22"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">' });
+}
+
+// src/push.js
+var enc2 = new TextEncoder();
+function b64urlToBytes(value) {
+  const s = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = s + "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+function bytesToB64url(bytes) {
+  let bin = "";
+  for (const b of new Uint8Array(bytes)) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function concat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+async function hkdf(salt, ikm, info, length) {
+  const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt, info },
+    key,
+    length * 8
+  );
+  return new Uint8Array(bits);
+}
+async function encryptPushPayload(subscription, payloadText) {
+  const uaPublic = b64urlToBytes(subscription.keys.p256dh);
+  const authSecret = b64urlToBytes(subscription.keys.auth);
+  if (uaPublic.length !== 65 || authSecret.length < 16) throw new Error("\u63A8\u64AD\u8A02\u95B1\u91D1\u9470\u683C\u5F0F\u4E0D\u6B63\u78BA");
+  const ephemeral = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveBits"]
+  );
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey));
+  const uaKey = await crypto.subtle.importKey(
+    "raw",
+    uaPublic,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const shared = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "ECDH", public: uaKey },
+    ephemeral.privateKey,
+    256
+  ));
+  const keyInfo = concat(enc2.encode("WebPush: info\0"), uaPublic, asPublic);
+  const prk = await hkdf(authSecret, shared, keyInfo, 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, prk, enc2.encode("Content-Encoding: aes128gcm\0"), 16);
+  const nonce = await hkdf(salt, prk, enc2.encode("Content-Encoding: nonce\0"), 12);
+  const aesKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const plaintext = concat(enc2.encode(payloadText), new Uint8Array([2]));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, tagLength: 128 },
+    aesKey,
+    plaintext
+  ));
+  const header = new Uint8Array(16 + 4 + 1 + asPublic.length);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = asPublic.length;
+  header.set(asPublic, 21);
+  return concat(header, ciphertext);
+}
+async function vapidAuthorization(env, endpoint) {
+  const publicKey = env.VAPID_PUBLIC_KEY;
+  const privateKey = env.VAPID_PRIVATE_KEY;
+  if (!publicKey || !privateKey) throw new Error("PWA \u63A8\u64AD\u91D1\u9470\u5C1A\u672A\u8A2D\u5B9A");
+  const pub = b64urlToBytes(publicKey);
+  if (pub.length !== 65 || pub[0] !== 4) throw new Error("VAPID \u516C\u9470\u683C\u5F0F\u4E0D\u6B63\u78BA");
+  const jwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: bytesToB64url(pub.slice(1, 33)),
+    y: bytesToB64url(pub.slice(33, 65)),
+    d: privateKey
+  };
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"]
+  );
+  const aud = new URL(endpoint).origin;
+  const header = bytesToB64url(enc2.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const claims = bytesToB64url(enc2.encode(JSON.stringify({
+    aud,
+    exp: Math.floor(Date.now() / 1e3) + 12 * 60 * 60,
+    sub: env.VAPID_SUBJECT || "https://wang-travel.jctdr0501.workers.dev/"
+  })));
+  const unsigned = `${header}.${claims}`;
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    enc2.encode(unsigned)
+  );
+  return `vapid t=${unsigned}.${bytesToB64url(signature)}, k=${publicKey}`;
+}
+async function sendWebPush(env, subscription, payload, fetchImpl = fetch, timeoutMs = 8e3) {
+  const body = await encryptPushPayload(subscription, JSON.stringify(payload));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("\u63A8\u64AD\u670D\u52D9\u903E\u6642")), timeoutMs);
+  let res;
+  try {
+    res = await fetchImpl(subscription.endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: await vapidAuthorization(env, subscription.endpoint),
+        TTL: "86400",
+        Urgency: "high",
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream"
+      },
+      body,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  return res;
+}
+var EVENT_TYPES = ["registration", "pickup", "contact"];
+function normalizePushEvents(value) {
+  if (!Array.isArray(value)) return [...EVENT_TYPES];
+  return [...new Set(value.filter((v) => EVENT_TYPES.includes(v)))];
+}
+async function notifyAdmins(db, env, event) {
+  try {
+    if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return { sent: 0, skipped: "no_vapid_keys" };
+    let rows;
+    try {
+      rows = await db.all("SELECT * FROM push_subscriptions");
+    } catch {
+      return { sent: 0, skipped: "no_table" };
+    }
+    const targets = rows.filter((r) => (!event.adminId || r.admin_id === event.adminId) && (event.type === "test" || (() => {
+      try {
+        return JSON.parse(r.events_json || "[]").includes(event.type);
+      } catch {
+        return false;
+      }
+    })()));
+    let sent = 0, failed = 0;
+    for (const row of targets) {
+      const subscription = { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } };
+      try {
+        const res = await sendWebPush(env, subscription, {
+          title: String(event.title || "\u65FA\u65C5\u904A\u5F8C\u53F0").slice(0, 80),
+          body: String(event.body || "").slice(0, 240),
+          url: event.url || "/admin",
+          tag: event.tag || event.type
+        });
+        if (res.status === 404 || res.status === 410) {
+          await db.run("DELETE FROM push_subscriptions WHERE id=?", row.id);
+          failed++;
+        } else if (res.ok || res.status === 201) {
+          sent++;
+          await db.run(
+            "UPDATE push_subscriptions SET last_success_at=?,last_error=NULL WHERE id=?",
+            (/* @__PURE__ */ new Date()).toISOString(),
+            row.id
+          );
+        } else {
+          failed++;
+          await db.run(
+            "UPDATE push_subscriptions SET last_error=? WHERE id=?",
+            `HTTP ${res.status}`,
+            row.id
+          );
+        }
+      } catch (err) {
+        failed++;
+        try {
+          await db.run(
+            "UPDATE push_subscriptions SET last_error=? WHERE id=?",
+            String(err.message || err).slice(0, 300),
+            row.id
+          );
+        } catch {
+        }
+      }
+    }
+    return { sent, failed };
+  } catch {
+    return { sent: 0, failed: 1 };
+  }
+}
+
+// src/pwa-icons.js
+var ICON_192_B64 = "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";
+var ICON_512_B64 = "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";
+
+// src/update-public-key.js
+var UPDATE_PUBLIC_KEY_B64 = "UTudxFQ40qkDGAF3Y97SPMCQ/O1VywZ1svmu2p/0zrA=";
+
+// src/update.js
+var DEFAULT_UPDATE_MANIFEST_URL = "https://jctdr0501-bot.github.io/wang-travel-updates/manifest.json";
+var WORKER_SCRIPT_NAME = "wang-travel";
+var COMPATIBILITY_DATE = "2026-12-25";
+var BASELINE_MIGRATIONS = [
+  { id: "0001_init", probeTable: "admin_users" },
+  { id: "0002_push_subscriptions", probeTable: "push_subscriptions" }
+];
+var enc3 = new TextEncoder();
+function parseSemver(v) {
+  const m = String(v || "").trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function compareSemver(a, b) {
+  const pa = parseSemver(a), pb = parseSemver(b);
+  if (!pa || !pb) throw new HttpError(400, `\u7248\u672C\u865F\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF1A${!pa ? a : b}`, "bad_version");
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  return 0;
+}
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+}
+function manifestSigningPayload(manifest) {
+  const { signature, ...rest } = manifest;
+  return enc3.encode(canonicalJson(rest));
+}
+function b64ToBytes(s) {
+  const bin = atob(String(s).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+async function sha256HexBytes(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function resolvePublicKeyB64(env) {
+  if (env.ENVIRONMENT !== "production" && env.UPDATE_PUBLIC_KEY_B64) return env.UPDATE_PUBLIC_KEY_B64;
+  return UPDATE_PUBLIC_KEY_B64;
+}
+async function verifyManifestSignature(manifest, publicKeyB64) {
+  if (!manifest || typeof manifest !== "object" || typeof manifest.signature !== "string" || !manifest.signature)
+    throw new HttpError(400, "\u66F4\u65B0\u8CC7\u8A0A\u7F3A\u5C11\u7C3D\u7AE0\uFF0C\u5DF2\u62D2\u7D55\u66F4\u65B0", "update_bad_signature");
+  let ok = false;
+  try {
+    const key = await crypto.subtle.importKey("raw", b64ToBytes(publicKeyB64), { name: "Ed25519" }, false, ["verify"]);
+    ok = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      b64ToBytes(manifest.signature),
+      manifestSigningPayload(manifest)
+    );
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new HttpError(400, "\u66F4\u65B0\u8CC7\u8A0A\u7C3D\u7AE0\u9A57\u8B49\u5931\u6557\uFF0C\u5DF2\u62D2\u7D55\u66F4\u65B0\uFF08\u53EF\u80FD\u88AB\u7AC4\u6539\uFF09", "update_bad_signature");
+  return true;
+}
+function validateManifest(manifest, manifestUrl) {
+  const bad2 = (msg) => {
+    throw new HttpError(400, `\u66F4\u65B0\u8CC7\u8A0A\u4E0D\u6B63\u78BA\uFF1A${msg}\uFF0C\u5DF2\u62D2\u7D55\u66F4\u65B0`, "update_bad_manifest");
+  };
+  if (!manifest || typeof manifest !== "object") bad2("\u4E0D\u662F\u7269\u4EF6");
+  if (!parseSemver(manifest.version)) bad2("version \u4E0D\u662F x.y.z");
+  if (manifest.min_version !== void 0 && manifest.min_version !== null && !parseSemver(manifest.min_version))
+    bad2("min_version \u4E0D\u662F x.y.z");
+  if (typeof manifest.changelog !== "string") bad2("\u7F3A\u5C11 changelog");
+  if (typeof manifest.bundle_url !== "string") bad2("\u7F3A\u5C11 bundle_url");
+  let bundleUrl;
+  try {
+    bundleUrl = new URL(manifest.bundle_url);
+  } catch {
+    bad2("bundle_url \u4E0D\u662F\u6709\u6548\u7DB2\u5740");
+  }
+  if (bundleUrl.protocol !== "https:") bad2("bundle_url \u5FC5\u9808\u662F https");
+  if (bundleUrl.origin !== new URL(manifestUrl).origin) bad2("bundle_url \u8207 manifest \u4E0D\u540C\u4F86\u6E90");
+  if (!/^[0-9a-f]{64}$/i.test(String(manifest.bundle_sha256 || ""))) bad2("bundle_sha256 \u683C\u5F0F\u4E0D\u6B63\u78BA");
+  if (!Array.isArray(manifest.migrations)) bad2("migrations \u5FC5\u9808\u662F\u9663\u5217");
+  for (const m of manifest.migrations) {
+    if (!m || typeof m.id !== "string" || !m.id || typeof m.sql !== "string")
+      bad2("migrations \u6BCF\u7B46\u9700\u6709 id \u8207 sql");
+    if (m.statements !== void 0 && (!Array.isArray(m.statements) || m.statements.some((x) => typeof x !== "string" || !x.trim())))
+      bad2("migrations statements \u5FC5\u9808\u662F\u975E\u7A7A\u5B57\u4E32\u9663\u5217");
+  }
+  return manifest;
+}
+function updateConfigured(env) {
+  return {
+    apiToken: !!cleanText(env.CF_API_TOKEN, 500),
+    accountId: !!cleanText(env.CF_ACCOUNT_ID, 200),
+    databaseId: !!cleanText(env.D1_DATABASE_ID, 200)
+  };
+}
+async function fetchWithTimeout2(fetchImpl, url, options = {}, timeoutMs = 2e4) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("\u66F4\u65B0\u4F86\u6E90\u9023\u7DDA\u903E\u6642")), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function cacheBust(url) {
+  const u = new URL(url);
+  u.searchParams.set("_wang_update", String(Date.now()));
+  return u.toString();
+}
+async function fetchManifest(env) {
+  const manifestUrl = cleanText(env.UPDATE_MANIFEST_URL, 1e3) || DEFAULT_UPDATE_MANIFEST_URL;
+  const fetchImpl = env.UPDATE_FETCH || fetch;
+  let res;
+  try {
+    res = await fetchWithTimeout2(fetchImpl, cacheBust(manifestUrl), { headers: { "cache-control": "no-cache" } });
+  } catch {
+    throw new HttpError(502, "\u7121\u6CD5\u9023\u7DDA\u5230\u66F4\u65B0\u4F86\u6E90\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u8A66", "update_fetch_failed");
+  }
+  if (!res.ok) throw new HttpError(502, `\u66F4\u65B0\u4F86\u6E90\u56DE\u61C9\u932F\u8AA4\uFF08HTTP ${res.status}\uFF09\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u8A66`, "update_fetch_failed");
+  const manifest = await res.json().catch(() => null);
+  validateManifest(manifest, manifestUrl);
+  await verifyManifestSignature(manifest, resolvePublicKeyB64(env));
+  return { manifest, manifestUrl };
+}
+async function checkForUpdate(env) {
+  const { manifest } = await fetchManifest(env);
+  const cmp = compareSemver(manifest.version, APP_VERSION);
+  return {
+    ok: true,
+    currentVersion: APP_VERSION,
+    latestVersion: manifest.version,
+    updateAvailable: cmp > 0,
+    changelog: manifest.changelog,
+    releasedAt: typeof manifest.released_at === "string" ? manifest.released_at : null,
+    configured: updateConfigured(env)
+  };
+}
+async function getSetting(db, key) {
+  const row = await db.one("SELECT value FROM settings WHERE key=?", key).catch(() => null);
+  return row ? row.value : null;
+}
+async function setSetting(db, key, value) {
+  await db.run(`INSERT INTO settings(key,value) VALUES(?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value);
+}
+async function tableExists(db, name) {
+  const row = await db.one(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+    name
+  ).catch(() => null);
+  return !!row;
+}
+function splitSqlStatements(sql) {
+  const out = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote) {
+        if (sql[i + 1] === quote) {
+          cur += sql[++i];
+        } else quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      while (i < sql.length && sql[i] !== "\n") i++;
+      cur += " ";
+      continue;
+    }
+    if (ch === ";") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+async function applyMigrations(db, migrations) {
+  await db.exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  const applied = new Set(parseJson(await getSetting(db, "applied_migrations"), []));
+  let bootstrapped = false;
+  for (const base of BASELINE_MIGRATIONS) {
+    if (!applied.has(base.id) && await tableExists(db, base.probeTable)) {
+      applied.add(base.id);
+      bootstrapped = true;
+    }
+  }
+  if (bootstrapped) await setSetting(db, "applied_migrations", JSON.stringify([...applied]));
+  const doneNow = [];
+  for (const m of migrations) {
+    if (applied.has(m.id)) continue;
+    try {
+      const statements = Array.isArray(m.statements) && m.statements.length ? m.statements : splitSqlStatements(m.sql);
+      for (const stmt of statements) {
+        try {
+          await db.run(stmt);
+        } catch (stmtErr) {
+          if (/duplicate column|already exists/i.test(String(stmtErr.message || stmtErr))) continue;
+          throw stmtErr;
+        }
+      }
+    } catch (err) {
+      throw new HttpError(
+        500,
+        `\u8CC7\u6599\u5EAB\u66F4\u65B0\uFF08${m.id}\uFF09\u5931\u6557\uFF0C\u5DF2\u4E2D\u6B62\u66F4\u65B0\uFF0C\u820A\u7248\u672A\u66F4\u52D5\u3002\u932F\u8AA4\uFF1A${String(err.message || err).slice(0, 300)}`,
+        "update_migration_failed"
+      );
+    }
+    applied.add(m.id);
+    doneNow.push(m.id);
+    await setSetting(db, "applied_migrations", JSON.stringify([...applied]));
+  }
+  return doneNow;
+}
+function plainTextBindings(env) {
+  const vars = {
+    // Always production with dev auth off after an online update,
+    // regardless of how the current deployment was configured.
+    ENVIRONMENT: "production",
+    ALLOW_DEV_AUTH: "0",
+    LINE_MONTHLY_FREE_QUOTA: cleanText(env.LINE_MONTHLY_FREE_QUOTA, 20) || "200",
+    LIFF_ID: cleanText(env.LIFF_ID, 200),
+    LINE_LOGIN_CHANNEL_ID: cleanText(env.LINE_LOGIN_CHANNEL_ID, 200),
+    CF_ACCOUNT_ID: cleanText(env.CF_ACCOUNT_ID, 200),
+    D1_DATABASE_ID: cleanText(env.D1_DATABASE_ID, 200),
+    UPDATE_MANIFEST_URL: cleanText(env.UPDATE_MANIFEST_URL, 1e3) || DEFAULT_UPDATE_MANIFEST_URL,
+    VAPID_SUBJECT: cleanText(env.VAPID_SUBJECT, 500)
+  };
+  return Object.entries(vars).filter(([, v]) => v !== "").map(([name, text]) => ({ type: "plain_text", name, text }));
+}
+async function applyUpdate({ db, env, adminId, expectedVersion }) {
+  const configured = updateConfigured(env);
+  if (!configured.apiToken || !configured.accountId || !configured.databaseId) {
+    throw new HttpError(
+      503,
+      "\u7DDA\u4E0A\u66F4\u65B0\u5C1A\u672A\u8A2D\u5B9A\u5B8C\u6210\uFF1A\u9700\u8981 CF_API_TOKEN\uFF08secret\uFF09\u3001CF_ACCOUNT_ID \u8207 D1_DATABASE_ID\uFF0C\u8ACB\u4F9D README \u4E00\u6B21\u6027\u8A2D\u5B9A\u5F8C\u518D\u8A66",
+      "update_not_configured"
+    );
+  }
+  const { manifest } = await fetchManifest(env);
+  if (manifest.version !== expectedVersion)
+    throw new HttpError(409, `\u66F4\u65B0\u7248\u672C\u5DF2\u8B8A\u66F4\uFF08\u6AA2\u67E5\u6642 ${expectedVersion}\uFF0C\u73FE\u5728 ${manifest.version}\uFF09\uFF0C\u8ACB\u91CD\u65B0\u6AA2\u67E5\u66F4\u65B0`, "update_version_changed");
+  if (compareSemver(manifest.version, APP_VERSION) <= 0)
+    throw new HttpError(400, `\u76EE\u524D\u5DF2\u662F\u6700\u65B0\u7248\u672C v${APP_VERSION}\uFF0C\u4E0D\u9700\u66F4\u65B0`, "update_not_newer");
+  if (manifest.min_version && compareSemver(APP_VERSION, manifest.min_version) < 0)
+    throw new HttpError(400, `\u6B64\u66F4\u65B0\u9700\u8981\u5148\u5347\u5230 v${manifest.min_version} \u4EE5\u4E0A\uFF0C\u8ACB\u5148\u624B\u52D5\u90E8\u7F72\u4E2D\u9593\u7248\u672C`, "update_min_version");
+  const fetchImpl = env.UPDATE_FETCH || fetch;
+  let bundleRes;
+  try {
+    bundleRes = await fetchWithTimeout2(fetchImpl, cacheBust(manifest.bundle_url), { headers: { "cache-control": "no-cache" } });
+  } catch {
+    throw new HttpError(502, "\u7121\u6CD5\u4E0B\u8F09\u66F4\u65B0\u5305\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u8A66\uFF0C\u820A\u7248\u672A\u66F4\u52D5", "update_fetch_failed");
+  }
+  if (!bundleRes.ok)
+    throw new HttpError(502, `\u66F4\u65B0\u5305\u4E0B\u8F09\u5931\u6557\uFF08HTTP ${bundleRes.status}\uFF09\uFF0C\u820A\u7248\u672A\u66F4\u52D5`, "update_fetch_failed");
+  const bundleBytes = new Uint8Array(await bundleRes.arrayBuffer());
+  const digest = await sha256HexBytes(bundleBytes);
+  if (digest.toLowerCase() !== String(manifest.bundle_sha256).toLowerCase())
+    throw new HttpError(400, "\u66F4\u65B0\u5305\u5167\u5BB9\u8207\u7C3D\u7AE0\u6E05\u55AE\u4E0D\u7B26\uFF08sha256 \u4E0D\u540C\uFF09\uFF0C\u5DF2\u62D2\u7D55\u66F4\u65B0", "update_bad_bundle");
+  const migrationsApplied = await applyMigrations(db, manifest.migrations);
+  const metadata = {
+    main_module: "bundle.js",
+    compatibility_date: COMPATIBILITY_DATE,
+    bindings: [
+      { type: "d1", name: "DB", id: cleanText(env.D1_DATABASE_ID, 200) },
+      ...plainTextBindings(env)
+    ],
+    keep_bindings: ["secret_text"]
+  };
+  const form = new FormData();
+  form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
+  form.append("bundle.js", new Blob([bundleBytes], { type: "application/javascript+module" }), "bundle.js");
+  const accountId = encodeURIComponent(cleanText(env.CF_ACCOUNT_ID, 200));
+  const dbState = migrationsApplied.length ? `\u8CC7\u6599\u5EAB\u5DF2\u66F4\u65B0\uFF08${migrationsApplied.join("\u3001")}\uFF09\u3001\u7A0B\u5F0F\u672A\u66F4\u65B0\uFF0C\u820A\u7248\u7A0B\u5F0F\u4ECD\u5728\u904B\u884C\uFF0C\u53EF\u7A0D\u5F8C\u91CD\u6309\u66F4\u65B0` : "\u820A\u7248\u4FDD\u7559\u672A\u66F4\u52D5";
+  let cfRes;
+  try {
+    cfRes = await fetchWithTimeout2(
+      fetchImpl,
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/${WORKER_SCRIPT_NAME}`,
+      { method: "PUT", headers: { authorization: `Bearer ${env.CF_API_TOKEN}` }, body: form }
+    );
+  } catch {
+    throw new HttpError(502, `\u7121\u6CD5\u9023\u7DDA Cloudflare \u90E8\u7F72\u65B0\u7248\uFF0C${dbState}`, "update_deploy_failed");
+  }
+  const cfData = await cfRes.json().catch(() => ({}));
+  if (!cfRes.ok || cfData.success === false) {
+    const detail = (cfData.errors || []).map((e) => e.message).filter(Boolean).join("\uFF1B").slice(0, 400);
+    throw new HttpError(
+      502,
+      `Cloudflare \u90E8\u7F72\u5931\u6557\uFF0C${dbState}${detail ? "\uFF1A" + detail : `\uFF08HTTP ${cfRes.status}\uFF09`}`,
+      "update_deploy_failed"
+    );
+  }
+  const record = { from: APP_VERSION, to: manifest.version, at: nowIso() };
+  try {
+    await setSetting(db, "last_update", JSON.stringify(record));
+  } catch {
+  }
+  await auditSafe(
+    db,
+    "admin",
+    adminId,
+    "online_update",
+    "worker",
+    null,
+    { ...record, migrationsApplied }
+  );
+  return { ok: true, fromVersion: APP_VERSION, toVersion: manifest.version, migrationsApplied };
+}
+
+// src/xlsx.js
+var CRC_TABLE = (() => {
+  const t = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 4294967295;
+  for (const b of bytes) c = CRC_TABLE[(c ^ b) & 255] ^ c >>> 8;
+  return (c ^ 4294967295) >>> 0;
+}
+var encoder = new TextEncoder();
+function zipStore(files) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  const u16 = (v) => [v & 255, v >> 8 & 255];
+  const u32 = (v) => [v & 255, v >> 8 & 255, v >> 16 & 255, v >>> 24 & 255];
+  for (const f of files) {
+    const nameBytes = encoder.encode(f.name);
+    const crc = crc32(f.data);
+    const local = new Uint8Array([
+      80,
+      75,
+      3,
+      4,
+      ...u16(20),
+      ...u16(2048),
+      ...u16(0),
+      ...u16(0),
+      ...u16(33),
+      ...u32(crc),
+      ...u32(f.data.length),
+      ...u32(f.data.length),
+      ...u16(nameBytes.length),
+      ...u16(0),
+      ...nameBytes
+    ]);
+    chunks.push(local, f.data);
+    central.push(new Uint8Array([
+      80,
+      75,
+      1,
+      2,
+      ...u16(20),
+      ...u16(20),
+      ...u16(2048),
+      ...u16(0),
+      ...u16(0),
+      ...u16(33),
+      ...u32(crc),
+      ...u32(f.data.length),
+      ...u32(f.data.length),
+      ...u16(nameBytes.length),
+      ...u16(0),
+      ...u16(0),
+      ...u16(0),
+      ...u16(0),
+      ...u32(0),
+      ...u32(offset),
+      ...nameBytes
+    ]));
+    offset += local.length + f.data.length;
+  }
+  const centralSize = central.reduce((a, c) => a + c.length, 0);
+  const end = new Uint8Array([
+    80,
+    75,
+    5,
+    6,
+    ...u16(0),
+    ...u16(0),
+    ...u16(files.length),
+    ...u16(files.length),
+    ...u32(centralSize),
+    ...u32(offset),
+    ...u16(0)
+  ]);
+  const out = new Uint8Array(offset + centralSize + end.length);
+  let pos = 0;
+  for (const c of [...chunks, ...central, end]) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+var xmlEsc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+function cellRef(col, row) {
+  let name = "";
+  let n = col;
+  do {
+    name = String.fromCharCode(65 + n % 26) + name;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return name + row;
+}
+function safeText(v) {
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r|%]/.test(s)) s = "'" + s;
+  return s;
+}
+function sheetXml(rows, widths, textColumns = []) {
+  const textCols = new Set(textColumns);
+  const cols = widths && widths.length ? "<cols>" + widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("") + "</cols>" : "";
+  const body = rows.map((row, r) => '<row r="' + (r + 1) + '">' + row.map((v, c) => {
+    const ref = cellRef(c, r + 1);
+    const style = r === 0 ? ' s="1"' : textCols.has(c) ? ' s="2"' : "";
+    if (typeof v === "number" && Number.isFinite(v) && !textCols.has(c)) return `<c r="${ref}"${style}><v>${v}</v></c>`;
+    const text = safeText(v);
+    if (text === "") return `<c r="${ref}"${style}/>`;
+    return `<c r="${ref}" t="inlineStr"${style}><is><t xml:space="preserve">${xmlEsc(text)}</t></is></c>`;
+  }).join("") + "</row>").join("");
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' + cols + "<sheetData>" + body + "</sheetData>" + (rows.length && rows[0].length ? `<autoFilter ref="A1:${cellRef(rows[0].length - 1, Math.max(1, rows.length))}"/>` : "") + "</worksheet>";
+}
+function buildXlsx(sheets) {
+  const sheetTags = sheets.map((s, i) => `<sheet name="${xmlEsc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("");
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetTags}</sheets></workbook>`;
+  const workbookRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheets.map((s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("") + `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+  const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>';
+  const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + sheets.map((s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("") + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>';
+  const rootRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
+  return zipStore([
+    { name: "[Content_Types].xml", data: encoder.encode(contentTypes) },
+    { name: "_rels/.rels", data: encoder.encode(rootRels) },
+    { name: "xl/workbook.xml", data: encoder.encode(workbook) },
+    { name: "xl/_rels/workbook.xml.rels", data: encoder.encode(workbookRels) },
+    { name: "xl/styles.xml", data: encoder.encode(styles) },
+    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: encoder.encode(sheetXml(s.rows, s.widths, s.textColumns || [])) }))
+  ]);
+}
+
+// src/app.js
+var ADMIN_COOKIE = "wang_admin_session";
+var CUSTOMER_COOKIE = "wang_customer_session";
+async function readBody(req) {
+  const type = req.headers.get("content-type") || "";
+  if (Number(req.headers.get("content-length") || 0) > 1e6) throw bad("\u9001\u51FA\u7684\u8CC7\u6599\u592A\u5927");
+  if (type.includes("application/json")) {
+    const text = await req.text();
+    if (text.length > 1e6) throw bad("\u9001\u51FA\u7684\u8CC7\u6599\u592A\u5927");
+    try {
+      return JSON.parse(text || "{}");
+    } catch {
+      return {};
+    }
+  }
+  if (type.includes("application/x-www-form-urlencoded") || type.includes("multipart/form-data")) {
+    const fd = await req.formData();
+    const out = {};
+    for (const [k, v] of fd.entries()) {
+      if (out[k] === void 0) out[k] = v;
+      else if (Array.isArray(out[k])) out[k].push(v);
+      else out[k] = [out[k], v];
+    }
+    return out;
+  }
+  return {};
+}
+function securityHeaders(res) {
+  const h = new Headers(res.headers);
+  h.set("x-content-type-options", "nosniff");
+  h.set("referrer-policy", "same-origin");
+  h.set("x-frame-options", "DENY");
+  h.set("content-security-policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://static.line-scdn.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://api.line.me; base-uri 'self'; form-action 'self'");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+function slugify(title) {
+  const base = String(title).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-").replace(/^-|-$/g, "") || "tour";
+  return `${base}-${Date.now().toString(36)}`;
+}
+function taipeiToday() {
+  return new Date(Date.now() + 8 * 36e5).toISOString().slice(0, 10);
+}
+async function retryKeyUuid(seed) {
+  const h = await sha256Hex(seed);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+var SYSTEM_FIELD_KEYS = /* @__PURE__ */ new Set([
+  "tour_ids",
+  "real_name",
+  "phone",
+  "people",
+  "passport_status",
+  "passport_expiry",
+  "taiwan_permit_status",
+  "taiwan_permit_expiry"
+]);
+var OPTIONAL_DOC_FIELD_KEYS = /* @__PURE__ */ new Set([
+  "passport_status",
+  "passport_expiry",
+  "taiwan_permit_status",
+  "taiwan_permit_expiry"
+]);
+function assertTourPickupOpen(tour) {
+  if (!tour) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
+  if (tour.status === "archived") throw bad("\u6B64\u5718\u5DF2\u5C01\u5B58\uFF0C\u4E0D\u80FD\u518D\u586B\u63A5\u9001\u6216\u6392\u8ECA\u901A\u77E5");
+  if (tour.return_date && tour.return_date < taipeiToday()) throw bad("\u6B64\u5718\u5DF2\u7D50\u675F\uFF08\u56DE\u7A0B\u65E5\u5DF2\u904E\uFF09\uFF0C\u4E0D\u80FD\u518D\u586B\u63A5\u9001\u6216\u6392\u8ECA\u901A\u77E5");
+}
+async function upsertCustomer(db, lineUserId, displayName = null, pictureUrl = null, followStatus = null) {
+  const realName = displayName && displayName !== "LINE \u5BA2\u4EBA" ? displayName : null;
+  const now = nowIso();
+  return await db.one(
+    `INSERT INTO customers(line_user_id,display_name,picture_url,follow_status,last_seen_at,created_at,updated_at)
+    VALUES(?,COALESCE(?,'LINE \u5BA2\u4EBA'),?,COALESCE(?,'unknown'),?,?,?)
+    ON CONFLICT(line_user_id) DO UPDATE SET
+      display_name=CASE WHEN ? IS NULL THEN customers.display_name ELSE excluded.display_name END,
+      picture_url=COALESCE(excluded.picture_url,customers.picture_url),
+      follow_status=CASE WHEN ? IS NULL THEN customers.follow_status ELSE excluded.follow_status END,
+      last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at
+    RETURNING *`,
+    lineUserId,
+    realName,
+    pictureUrl,
+    followStatus,
+    now,
+    now,
+    now,
+    realName,
+    followStatus
+  );
+}
+async function lineSentThisMonth(db) {
+  const taipeiNow = new Date(Date.now() + 8 * 36e5);
+  const startUtc = new Date(Date.UTC(taipeiNow.getUTCFullYear(), taipeiNow.getUTCMonth(), 1) - 8 * 36e5).toISOString();
+  const row = await db.one("SELECT COUNT(*) AS n FROM deliveries WHERE status='sent' AND created_at>=?", startUtc);
+  return row?.n || 0;
+}
+async function usageInfo(db, env) {
+  const quota = toInt(env.LINE_MONTHLY_FREE_QUOTA, 200);
+  const sent = await lineSentThisMonth(db);
+  return {
+    lineSentThisMonth: sent,
+    lineMonthlyFreeQuota: quota,
+    lineRemainingEstimate: Math.max(0, quota - sent),
+    cloudflare: {
+      connected: false,
+      todayRequests: null,
+      warningThreshold: 5e4,
+      moveFlightThreshold: 8e4,
+      note: "\u5C1A\u672A\u4E32\u63A5 Cloudflare \u7528\u91CF API\uFF1B50k \u63D0\u9192\u300180k \u6E96\u5099\u642C flight-proxy"
+    }
+  };
+}
+function pickupView(p) {
+  return { ...p, special: parseJson(p.special_json, []) };
+}
+function parseDateOnly(value) {
+  const m = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(d.getTime()) || d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) return null;
+  return d;
+}
+function addMonths(date, months) {
+  const d = new Date(date.getTime());
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, lastDay));
+  return d;
+}
+function cleanDateField(value, label) {
+  const v = cleanText(value, 20);
+  if (v && !parseDateOnly(v)) throw bad(label + "\u65E5\u671F\u683C\u5F0F\u4E0D\u6B63\u78BA");
+  return v || null;
+}
+function assessPassport(status, expiry, departureDate, docName = "\u8B77\u7167") {
+  const selected = cleanText(status, 80);
+  const expiryDate = parseDateOnly(expiry);
+  if (selected === "\u5C1A\u672A\u8FA6\u8B49" && !expiryDate) return { status: selected, label: "\u5C1A\u672A\u8FA6\u8B49", level: "warn", warning: docName + "\u5C1A\u672A\u8FA6\u8B49\uFF0C\u9818\u968A\u9700\u63D0\u9192\u5BA2\u4EBA\u8FA6\u7406\u3002" };
+  if (!expiryDate) {
+    if (selected === "\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708") return { status: selected, label: selected, level: "warn", warning: "\u5BA2\u4EBA\u81EA\u9078" + docName + "\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708\uFF0C\u4F46\u672A\u586B\u6548\u671F\u65E5\u671F\uFF08\u9078\u586B\uFF09\uFF0C\u8ACB\u9818\u968A\u78BA\u8A8D\u3002" };
+    if (selected === "\u4E0D\u78BA\u5B9A") return { status: selected, label: selected, level: "warn", warning: docName + "\u6548\u671F\u672A\u78BA\u8A8D\uFF08\u6548\u671F\u9078\u586B\uFF09\uFF0C\u8ACB\u9818\u968A\u78BA\u8A8D\u3002" };
+    if (!selected) return { status: selected, label: "\u672A\u586B", level: "warn", warning: "" };
+    return { status: selected, label: selected, level: "warn", warning: "\u5BA2\u4EBA\u9078" + docName + "\u300C" + selected + "\u300D\u4F46\u672A\u586B\u6548\u671F\u65E5\u671F\uFF08\u9078\u586B\uFF09\uFF0C\u5DF2\u4FDD\u7559\u81EA\u9078\u72C0\u614B\uFF0C\u8ACB\u9818\u968A\u78BA\u8A8D\u3002" };
+  }
+  const base = parseDateOnly(departureDate) || parseDateOnly(nowIso().slice(0, 10));
+  let derived = "\u6548\u671F\u6B63\u5E38", level = "ok", warning = "";
+  if (expiryDate <= base) {
+    derived = "\u5DF2\u904E\u671F";
+    level = "bad";
+    warning = docName + "\u6548\u671F\u5DF2\u904E\u671F\u6216\u51FA\u767C\u524D\u5230\u671F\uFF0C\u9700\u63DB\u8B49\u3002";
+  } else if (expiryDate < addMonths(base, 6)) {
+    derived = "\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708";
+    level = "warn";
+    warning = docName + "\u6548\u671F\u8DDD\u51FA\u767C\u65E5\u4E0D\u8DB3 6 \u500B\u6708\uFF0C\u53EF\u80FD\u9700\u63DB\u8B49\uFF0C\u8ACB\u9818\u968A\u78BA\u8A8D\u76EE\u7684\u5730\u898F\u5B9A\u3002";
+  }
+  if (selected && selected !== derived) {
+    warning = (warning ? warning + " " : "") + `\u5BA2\u4EBA\u81EA\u9078${docName}\u300C${selected}\u300D\u8207\u6548\u671F\u65E5\u671F\u4E0D\u4E00\u81F4\uFF0C\u7CFB\u7D71\u5DF2\u4F9D\u65E5\u671F\u5224\u65B7\u70BA\u300C${derived}\u300D\u3002`;
+    if (level === "ok") level = "warn";
+  }
+  return { status: derived, label: derived, level, warning };
+}
+var DOC_STATUSES = ["", "\u6548\u671F\u6B63\u5E38", "\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708", "\u5DF2\u904E\u671F", "\u5C1A\u672A\u8FA6\u8B49", "\u4E0D\u78BA\u5B9A"];
+function cleanDocNumber(value, label) {
+  const v = cleanText(value, 40).toUpperCase().replace(/\s+/g, "");
+  if (v && !/^[A-Z0-9-]{1,30}$/.test(v)) throw bad(label + "\u865F\u78BC\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u586B\u82F1\u6578\u5B57\u6216\u9023\u5B57\u865F\uFF0830 \u78BC\u5167\uFF09");
+  return v;
+}
+function legacyCompanionNames(text) {
+  return String(text || "").split(/[、,，;；\n]+/).map((x) => x.trim()).filter(Boolean);
+}
+function parseCompanionsJson(row) {
+  const list = parseJson(row?.companions_json, null);
+  if (Array.isArray(list)) return list;
+  return legacyCompanionNames(row?.companions).map((name) => ({
+    name,
+    passport_status: "",
+    passport_expiry: null,
+    passport_number: "",
+    taiwan_permit_status: "",
+    taiwan_permit_expiry: null,
+    taiwan_permit_number: ""
+  }));
+}
+function validateCompanions(raw, people, { allowNumbers = false, existing = [] } = {}) {
+  const need = Math.max(0, people - 1);
+  let list = raw;
+  if (list === void 0 || list === null) list = [];
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      throw bad("\u540C\u884C\u8005\u8CC7\u6599\u683C\u5F0F\u4E0D\u6B63\u78BA");
+    }
+  }
+  if (!Array.isArray(list)) throw bad("\u540C\u884C\u8005\u8CC7\u6599\u683C\u5F0F\u4E0D\u6B63\u78BA");
+  if (list.length !== need)
+    throw bad(need ? `\u53C3\u52A0 ${people} \u4EBA\u9700\u8981\u586B ${need} \u4F4D\u540C\u884C\u8005\u7684\u5B8C\u6574\u8CC7\u6599\uFF08\u59D3\u540D\u3001\u8B77\u7167\u3001\u53F0\u80DE\u8B49\uFF09` : "\u53C3\u52A0 1 \u4EBA\u4E0D\u9700\u8981\u586B\u540C\u884C\u8005");
+  return list.map((c, i) => {
+    if (!c || typeof c !== "object") throw bad(`\u7B2C ${i + 1} \u4F4D\u540C\u884C\u8005\u8CC7\u6599\u4E0D\u6B63\u78BA`);
+    const name = cleanText(c.name, 80);
+    if (!name) throw bad(`\u8ACB\u586B\u7B2C ${i + 1} \u4F4D\u540C\u884C\u8005\u59D3\u540D`);
+    for (const [statusKey, expiryKey, label] of [["passport_status", "passport_expiry", "\u8B77\u7167"], ["taiwan_permit_status", "taiwan_permit_expiry", "\u53F0\u80DE\u8B49"]]) {
+      if (!DOC_STATUSES.includes(cleanText(c[statusKey], 80))) throw bad(`${name} \u7684${label}\u72C0\u614B\u4E0D\u6B63\u78BA`);
+      cleanDateField(c[expiryKey], name + " " + label + "\u6548\u671F");
+    }
+    const prev = existing.find((x) => x.name === name) || (existing.length === list.length ? existing[i] : null) || {};
+    return {
+      name,
+      passport_status: cleanText(c.passport_status, 80),
+      passport_expiry: cleanText(c.passport_expiry, 20) || null,
+      passport_number: allowNumbers ? cleanDocNumber(c.passport_number, name + " \u8B77\u7167") : prev.passport_number || "",
+      taiwan_permit_status: cleanText(c.taiwan_permit_status, 80),
+      taiwan_permit_expiry: cleanText(c.taiwan_permit_expiry, 20) || null,
+      taiwan_permit_number: allowNumbers ? cleanDocNumber(c.taiwan_permit_number, name + " \u53F0\u80DE\u8B49") : prev.taiwan_permit_number || ""
+    };
+  });
+}
+function assessCompanions(list, departureDate) {
+  const warnings = [];
+  const assessed = list.map((c) => {
+    const passport = assessPassport(c.passport_status, c.passport_expiry, departureDate, "\u8B77\u7167");
+    const permit = assessPassport(c.taiwan_permit_status, c.taiwan_permit_expiry, departureDate, "\u53F0\u80DE\u8B49");
+    for (const w of [passport.warning, permit.warning])
+      if (w && !warnings.includes(c.name + "\uFF1A" + w)) warnings.push(c.name + "\uFF1A" + w);
+    return {
+      ...c,
+      passport_status: passport.status,
+      taiwan_permit_status: permit.status,
+      passport_assessment: passport,
+      taiwan_permit_assessment: permit
+    };
+  });
+  return { companions: assessed, warnings };
+}
+function companionsForStorage(list) {
+  return list.map(({ passport_assessment, taiwan_permit_assessment, ...c }) => c);
+}
+function companionsSummary(list) {
+  return list.map((c) => c.name).join("\u3001");
+}
+var ROOM_TYPES = ["single", "double", "unspecified"];
+var ROOM_LABELS = { single: "\u55AE\u4EBA\u623F", double: "\u96D9\u4EBA\u623F", unspecified: "\u7531\u9818\u968A\u5B89\u6392" };
+function validateRoom(body, fallback = {}) {
+  const roomType = body.room_type === void 0 || body.room_type === null || body.room_type === "" ? fallback.room_type || "unspecified" : cleanText(body.room_type, 20);
+  if (!ROOM_TYPES.includes(roomType)) throw bad("\u4F4F\u5BBF\u9700\u6C42\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u9078\u64C7\u55AE\u4EBA\u623F\u3001\u96D9\u4EBA\u623F\u6216\u7531\u9818\u968A\u5B89\u6392");
+  const roommate = cleanText(body.roommate_name, 80);
+  if (roomType === "double" && !roommate) throw bad("\u9078\u96D9\u4EBA\u623F\u8ACB\u586B\u8DDF\u54EA\u4F4D\u5BA2\u4EBA\u540C\u623F\uFF08\u5C0D\u65B9\u59D3\u540D\uFF09");
+  return { room_type: roomType, roommate_name: roomType === "double" ? roommate : null };
+}
+var normName = (v) => String(v || "").replace(/\s+/g, "");
+function regTravelerNames(r) {
+  return [r.real_name, ...parseCompanionsJson(r).map((c) => c.name)].filter(Boolean);
+}
+function roomPairingForTour(regs) {
+  const out = /* @__PURE__ */ new Map();
+  for (const r of regs) {
+    const type = ROOM_TYPES.includes(r.room_type) ? r.room_type : "unspecified";
+    if (type === "single") {
+      out.set(r.id, { status: "single", label: "\u55AE\u4EBA\u623F", partnerId: null });
+      continue;
+    }
+    if (type === "unspecified") {
+      out.set(r.id, { status: "unspecified", label: "\u7531\u9818\u968A\u5B89\u6392", partnerId: null });
+      continue;
+    }
+    const target = normName(r.roommate_name);
+    const ownCompanions = parseCompanionsJson(r).map((c) => normName(c.name));
+    if (target && ownCompanions.includes(target)) {
+      out.set(r.id, { status: "paired", label: "\u5DF2\u914D\u5C0D", partnerId: r.id });
+      continue;
+    }
+    const targets = regs.filter((x) => x.id !== r.id && regTravelerNames(x).some((n) => normName(n) === target));
+    if (!targets.length) {
+      out.set(r.id, { status: "not_registered", label: "\u540C\u623F\u5BA2\u4EBA\u672A\u767B\u8A18", partnerId: null });
+      continue;
+    }
+    const mine = regTravelerNames(r).map(normName);
+    const mutual = targets.find((x) => x.room_type === "double" && mine.includes(normName(x.roommate_name)));
+    if (mutual) out.set(r.id, { status: "paired", label: "\u5DF2\u914D\u5C0D", partnerId: mutual.id });
+    else out.set(r.id, { status: "not_mutual", label: "\u5C0D\u65B9\u672A\u4E92\u76F8\u6307\u5B9A", partnerId: targets[0].id });
+  }
+  return out;
+}
+function roomPairingByReg(regs) {
+  const byTour = /* @__PURE__ */ new Map();
+  for (const r of regs) {
+    if (!byTour.has(r.tour_id)) byTour.set(r.tour_id, []);
+    byTour.get(r.tour_id).push(r);
+  }
+  const out = /* @__PURE__ */ new Map();
+  for (const tourRegs of byTour.values())
+    for (const [id, v] of roomPairingForTour(tourRegs)) out.set(id, v);
+  return out;
+}
+function parsePickupNeed(body) {
+  const raw = body.pickup_needed !== void 0 ? body.pickup_needed : body.pickup_need_type;
+  const addressProvided = body.pickup_address !== void 0 && body.pickup_address !== null;
+  const address = cleanText(body.pickup_address, 300);
+  if (raw === void 0 || raw === null || raw === "")
+    return { specified: false, needed: null, address, addressProvided };
+  if (raw === 1 || raw === true || raw === "1" || raw === "need")
+    return { specified: true, needed: 1, address, addressProvided };
+  if (raw === 0 || raw === false || raw === "0" || raw === "none")
+    return { specified: true, needed: 0, address, addressProvided };
+  throw bad("\u6A5F\u5834\u63A5\u9001\u9700\u6C42\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u9078\u64C7\u9700\u8981\u6216\u4E0D\u9700\u8981");
+}
+function effectivePickupNeeded(r) {
+  if (r.pickup_needed === 1 || r.pickup_needed === 0) return r.pickup_needed;
+  if (r.pickup_need_type === "need") return 1;
+  if (r.pickup_need_type === "none") return 0;
+  return null;
+}
+function pickupNeedLabel(r) {
+  const need = effectivePickupNeeded(r);
+  if (need === null) return "\u672A\u586B";
+  if (need === 0) return "\u4E0D\u9700\u8981";
+  return (r.pickup_address || "").trim() ? "\u9700\u8981" : "\u9700\u8981\u30FB\u5730\u5740\u5F85\u88DC";
+}
+function pickupSyncStatements({ registrationId = null, tourId, customerId, people, need, existingRows = [], legDetails = null }) {
+  const byLeg = Object.fromEntries(existingRows.map((r) => [r.leg, r]));
+  const needType = need.needed ? "need" : "none";
+  return ["out", "back"].map((leg) => {
+    const existing = byLeg[leg];
+    const address = need.needed ? need.addressProvided ? need.address : existing?.address || "" : existing?.address || need.address || "";
+    const detail = legDetails?.[leg] || {};
+    const legPeople = detail.people ?? existing?.people ?? people;
+    const legLuggage = detail.luggage ?? existing?.luggage ?? 0;
+    const special = detail.special ?? existing?.special_json ?? "[]";
+    const note = detail.note ?? existing?.note ?? "";
+    let status, vehicleId = null, pickupTime = null, notifiedAt = null, acknowledgedAt = null;
+    if (!need.needed) status = "not_needed";
+    else if (!address) status = "pending";
+    else if (existing && existing.status === "assigned" && existing.need_type === "need" && (existing.address || "") === address) {
+      status = "assigned";
+      vehicleId = existing.vehicle_id;
+      pickupTime = existing.pickup_time;
+      notifiedAt = existing.notified_at;
+      acknowledgedAt = existing.acknowledged_at || null;
+    } else status = "pending";
+    const regExpr = registrationId ? "?" : "(SELECT id FROM registrations WHERE tour_id=? AND customer_id=?)";
+    const regParams = registrationId ? [registrationId] : [tourId, customerId];
+    return {
+      sql: `INSERT INTO pickup_requests(registration_id,tour_id,customer_id,leg,need_type,address,people,luggage,special_json,note,status,vehicle_id,pickup_time,notified_at,acknowledged_at,created_at,updated_at)
+      VALUES(${regExpr},?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(registration_id,leg) DO UPDATE SET need_type=excluded.need_type,address=excluded.address,people=excluded.people,
+      luggage=excluded.luggage,special_json=excluded.special_json,note=excluded.note,status=excluded.status,vehicle_id=excluded.vehicle_id,
+      pickup_time=excluded.pickup_time,notified_at=excluded.notified_at,acknowledged_at=excluded.acknowledged_at,updated_at=excluded.updated_at`,
+      params: [
+        ...regParams,
+        tourId,
+        customerId,
+        leg,
+        needType,
+        address,
+        legPeople,
+        legLuggage,
+        special,
+        note,
+        status,
+        vehicleId,
+        pickupTime,
+        notifiedAt,
+        acknowledgedAt,
+        nowIso(),
+        nowIso()
+      ]
+    };
+  });
+}
+function cleanItineraryUrl(value) {
+  const url = cleanText(value, 2e3);
+  if (!url) return "";
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw bad("\u884C\u7A0B\u4ECB\u7D39\u9023\u7D50\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u8CBC\u5B8C\u6574\u7684 https:// \u9023\u7D50");
+  }
+  if (parsed.protocol !== "https:") throw bad("\u884C\u7A0B\u4ECB\u7D39\u9023\u7D50\u9700\u4F7F\u7528 https:// \u958B\u982D");
+  return parsed.toString();
+}
+async function handleRequest(req, env = {}) {
+  const db = env.DB_ADAPTER || d1Adapter(env.DB);
+  const url = new URL(req.url);
+  const path = url.pathname;
+  const method = req.method;
+  const cookies = parseCookies(req);
+  try {
+    if (method === "GET" && path === "/manifest.webmanifest") {
+      return securityHeaders(new Response(JSON.stringify({
+        name: "\u65FA\u65C5\u904A\u5F8C\u53F0",
+        short_name: "\u65FA\u65C5\u904A\u5F8C\u53F0",
+        lang: "zh-Hant",
+        start_url: "/admin",
+        scope: "/",
+        display: "standalone",
+        background_color: "#fff8ec",
+        theme_color: "#8f1d22",
+        icons: [
+          { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any maskable" },
+          { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any maskable" }
+        ]
+      }), { headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "public, max-age=86400" } }));
+    }
+    if (method === "GET" && (path === "/icon-192.png" || path === "/icon-512.png")) {
+      const bytes = b64urlToBytes((path === "/icon-192.png" ? ICON_192_B64 : ICON_512_B64).replace(/\+/g, "-").replace(/\//g, "_"));
+      return securityHeaders(new Response(bytes, { headers: { "content-type": "image/png", "cache-control": "public, max-age=604800" } }));
+    }
+    if (method === "GET" && path === "/sw.js") {
+      const sw = `self.addEventListener('install',e=>{self.skipWaiting();});
+self.addEventListener('activate',e=>{e.waitUntil(self.clients.claim());});
+self.addEventListener('push',e=>{
+  let data={title:'\u65FA\u65C5\u904A\u5F8C\u53F0',body:'\u6709\u65B0\u7684\u5F85\u8655\u7406\u4E8B\u9805',url:'/admin',tag:'wang-travel'};
+  try{data={...data,...e.data.json()};}catch(_){}
+  e.waitUntil(self.registration.showNotification(data.title,{
+    body:data.body,icon:'/icon-192.png',badge:'/icon-192.png',tag:data.tag,
+    renotify:true,data:{url:data.url||'/admin'}
+  }));
+});
+self.addEventListener('notificationclick',e=>{
+  e.notification.close();
+  const target=new URL(e.notification.data?.url||'/admin',self.location.origin).href;
+  e.waitUntil((async()=>{
+    const wins=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+    for(const w of wins){if(w.url.startsWith(self.location.origin)){await w.focus();if('navigate' in w)await w.navigate(target);return;}}
+    await self.clients.openWindow(target);
+  })());
+});`;
+      return securityHeaders(new Response(sw, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "no-cache", "service-worker-allowed": "/" } }));
+    }
+    let page = url.searchParams.get("page") || "";
+    const liffState = url.searchParams.get("liff.state") || "";
+    if (!page && liffState) {
+      const stateQuery = liffState.includes("?") ? liffState.slice(liffState.indexOf("?") + 1) : "";
+      const statePage = new URLSearchParams(stateQuery).get("page") || "";
+      const statePath = liffState.split("?")[0].replace(/^\//, "");
+      const candidate = statePage || statePath;
+      if (["tours", "register", "pickup", "contact", "privacy", "terms"].includes(candidate)) page = candidate;
+    }
+    if (method === "GET" && (path === "/tours" || path === "/" && (!page || page === "tours"))) {
+      const tours = await db.all("SELECT * FROM tours WHERE status='published' AND departure_date IS NOT NULL AND return_date IS NOT NULL AND departure_date>=? ORDER BY departure_date,id DESC", taipeiToday());
+      return securityHeaders(html(toursPage(tours)));
+    }
+    if (method === "GET" && (path === "/contact" || path === "/" && page === "contact")) return securityHeaders(html(contactPage()));
+    if (method === "GET" && (path === "/privacy" || path === "/" && page === "privacy")) return securityHeaders(html(privacyPage()));
+    if (method === "GET" && (path === "/terms" || path === "/" && page === "terms")) return securityHeaders(html(termsPage()));
+    if (method === "GET" && (path === "/register" || path === "/" && page === "register")) {
+      const tours = await db.all("SELECT * FROM tours WHERE status='published' AND registration_open=1 AND departure_date IS NOT NULL AND return_date IS NOT NULL AND departure_date>=? ORDER BY departure_date,id DESC", taipeiToday());
+      const fields = await db.all("SELECT * FROM form_fields ORDER BY sort_order,id");
+      return securityHeaders(html(registerPage(env, tours, fields, url.searchParams.get("tour"))));
+    }
+    if (method === "GET" && (path === "/pickup" || path === "/" && page === "pickup")) return securityHeaders(html(pickupPage(env)));
+    if (method === "GET" && path === "/health") return securityHeaders(json({ ok: true, service: "wang-travel", version: APP_VERSION, time: nowIso() }));
+    if (method === "POST" && path === "/api/customer/session") {
+      rateLimit(`customer-session:${clientIp(req)}`, 30);
+      const body = await readBody(req);
+      let identity;
+      if (body.idToken) {
+        identity = await verifyLineIdToken(body.idToken, env);
+      } else if (body.devUserId) {
+        if (!(env.ALLOW_DEV_AUTH === "1" && env.ENVIRONMENT !== "production")) throw forbidden("\u958B\u767C mock \u767B\u5165\u672A\u555F\u7528");
+        identity = { lineUserId: `dev:${cleanText(body.devUserId, 80)}`, displayName: cleanText(body.displayName, 80) || "\u6E2C\u8A66\u5BA2\u4EBA", pictureUrl: null };
+      } else throw bad("\u7F3A\u5C11 LINE ID token");
+      let pictureUrl = null;
+      if (identity.pictureUrl) {
+        try {
+          const u = new URL(identity.pictureUrl);
+          if (u.protocol === "https:" && u.hostname === "profile.line-scdn.net") pictureUrl = identity.pictureUrl;
+        } catch {
+        }
+      }
+      const customer = await upsertCustomer(
+        db,
+        identity.lineUserId,
+        cleanText(identity.displayName, 80) || null,
+        pictureUrl,
+        null
+      );
+      const session = await createCustomerSession(db, customer.id);
+      return securityHeaders(json(
+        { id: customer.id, displayName: customer.display_name, csrfToken: session.csrf },
+        200,
+        { "set-cookie": cookie(CUSTOMER_COOKIE, session.token, 30 * 86400) }
+      ));
+    }
+    const customerSession = await getCustomerSession(db, cookies[CUSTOMER_COOKIE]);
+    if (method === "GET" && path === "/api/customer/me") {
+      requireCustomer(customerSession);
+      return securityHeaders(json({ id: customerSession.id, displayName: customerSession.display_name, csrfToken: customerSession.csrf_token }));
+    }
+    if (method === "GET" && path === "/api/tours") {
+      const tours = await db.all("SELECT id,title,destination,departure_date,return_date,summary,itinerary,itinerary_url,notes,registration_open FROM tours WHERE status='published' AND departure_date IS NOT NULL AND return_date IS NOT NULL AND departure_date>=? ORDER BY departure_date", taipeiToday());
+      return securityHeaders(json({ tours }));
+    }
+    if (method === "POST" && path === "/api/registrations") {
+      requireCustomer(customerSession);
+      rateLimit(`register:${customerSession.line_user_id}`, 20);
+      const body = await readBody(req);
+      checkCsrf(req, customerSession, body);
+      const tourIds = [...new Set((Array.isArray(body.tour_ids) ? body.tour_ids : [body.tour_ids]).map(Number).filter(Boolean))];
+      if (!tourIds.length) throw bad("\u8ACB\u81F3\u5C11\u9078\u64C7\u4E00\u500B\u5718\u5225");
+      const realName = cleanText(body.real_name, 80);
+      const phone = normalizePhone(body.phone);
+      if (!realName) throw bad("\u8ACB\u586B\u5831\u540D\u59D3\u540D\uFF08\u672C\u540D\uFF09");
+      if (!validTaiwanMobile(phone)) throw bad("\u624B\u6A5F\u865F\u78BC\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u586B 09 \u958B\u982D 10 \u78BC");
+      const people = toInt(body.people, 1);
+      if (people < 1 || people > 20) throw bad("\u53C3\u52A0\u4EBA\u6578\u9700\u4ECB\u65BC 1 \u5230 20");
+      const fields = await db.all("SELECT * FROM form_fields WHERE visible=1 ORDER BY sort_order");
+      const known = /* @__PURE__ */ new Set(["tour_ids", "real_name", "phone", "people", "companions", "companions_detail", "passport_status", "passport_expiry", "taiwan_permit_status", "taiwan_permit_expiry", "dietary", "note", "room_type", "roommate_name", "pickup_needed", "pickup_need_type", "pickup_address"]);
+      const custom = {};
+      for (const f of fields) {
+        const v = body[f.field_key];
+        const empty = v === void 0 || v === "" || Array.isArray(v) && !v.length;
+        if (f.required && empty && f.field_key !== "companions" && !OPTIONAL_DOC_FIELD_KEYS.has(f.field_key)) throw bad(`\u8ACB\u586B\u5BEB\u300C${f.label}\u300D`);
+        if (empty) continue;
+        const options = parseJson(f.options_json, []);
+        if ((f.type === "select" || f.type === "multiselect") && Array.isArray(options) && options.length) {
+          const vals = (Array.isArray(v) ? v : [v]).map(String);
+          if (vals.some((x) => !options.map(String).includes(x))) throw bad(`\u300C${f.label}\u300D\u9078\u9805\u4E0D\u6B63\u78BA`);
+        }
+        if (f.type === "date" && !parseDateOnly(v)) throw bad(`\u300C${f.label}\u300D\u65E5\u671F\u683C\u5F0F\u4E0D\u6B63\u78BA`);
+        if (f.type === "number" && !Number.isFinite(Number(v))) throw bad(`\u300C${f.label}\u300D\u9700\u586B\u6578\u5B57`);
+        if (!known.has(f.field_key)) custom[f.field_key] = Array.isArray(v) ? v.map((x) => cleanText(x, 500)) : cleanText(v, 2e3);
+      }
+      const docStatuses = ["", "\u6548\u671F\u6B63\u5E38", "\u6548\u671F\u4E0D\u8DB3 6 \u500B\u6708", "\u5DF2\u904E\u671F", "\u5C1A\u672A\u8FA6\u8B49", "\u4E0D\u78BA\u5B9A"];
+      for (const [statusKey, expiryKey, label] of [["passport_status", "passport_expiry", "\u8B77\u7167"], ["taiwan_permit_status", "taiwan_permit_expiry", "\u53F0\u80DE\u8B49"]]) {
+        if (!docStatuses.includes(cleanText(body[statusKey], 80))) throw bad(label + "\u72C0\u614B\u4E0D\u6B63\u78BA");
+        cleanDateField(body[expiryKey], label + "\u6548\u671F");
+      }
+      const dietaryField = fields.find((f) => f.field_key === "dietary");
+      const dietaryOptions = dietaryField ? parseJson(dietaryField.options_json, []) : [];
+      const dietary = (Array.isArray(body.dietary) ? body.dietary : body.dietary ? [body.dietary] : []).map((x) => cleanText(x, 80)).filter(Boolean);
+      if (dietaryOptions.length && dietary.some((x) => !dietaryOptions.map(String).includes(x))) throw bad("\u98F2\u98DF\u7981\u5FCC\u9078\u9805\u4E0D\u6B63\u78BA");
+      const companionsInput = validateCompanions(body.companions_detail, people);
+      const room = validateRoom(body);
+      if (room.room_type === "double" && normName(room.roommate_name) === normName(realName)) throw bad("\u540C\u623F\u5BA2\u4EBA\u4E0D\u80FD\u586B\u81EA\u5DF1\uFF0C\u8ACB\u586B\u5C0D\u65B9\u59D3\u540D");
+      const pickupNeed = parsePickupNeed(body);
+      const selectedTours = [];
+      for (const tourId of tourIds) {
+        const tour = await db.one("SELECT * FROM tours WHERE id=? AND status='published' AND registration_open=1 AND departure_date IS NOT NULL AND return_date IS NOT NULL AND departure_date>=?", tourId, taipeiToday());
+        if (!tour) throw bad("\u6240\u9078\u5718\u5225\u76EE\u524D\u672A\u958B\u653E\u767B\u8A18\uFF08\u672A\u8A2D\u5B9A\u65E5\u671F\u6216\u5DF2\u51FA\u767C\u7684\u5718\u4E0D\u80FD\u767B\u8A18\uFF09");
+        selectedTours.push(tour);
+      }
+      const titles = [];
+      const passportWarnings = [];
+      const newTitles = [];
+      const depositReview = [];
+      const statements = [];
+      for (const tour of selectedTours) {
+        const tourId = tour.id;
+        titles.push(tour.title);
+        const existingReg = await db.one("SELECT id,people,deposit_status,companions,companions_json,pickup_needed FROM registrations WHERE tour_id=? AND customer_id=?", tourId, customerSession.id);
+        if (!existingReg) newTitles.push(tour.title);
+        if (existingReg && existingReg.deposit_status === "paid" && existingReg.people !== people)
+          depositReview.push({ registrationId: existingReg.id, tourId, tourTitle: tour.title, oldPeople: existingReg.people, newPeople: people });
+        const passport = assessPassport(body.passport_status, body.passport_expiry, tour.departure_date, "\u8B77\u7167");
+        const permit = assessPassport(body.taiwan_permit_status, body.taiwan_permit_expiry, tour.departure_date, "\u53F0\u80DE\u8B49");
+        for (const w of [passport.warning, permit.warning]) if (w && !passportWarnings.includes(w)) passportWarnings.push(w);
+        const withNumbers = validateCompanions(
+          companionsInput,
+          people,
+          { existing: existingReg ? parseCompanionsJson(existingReg) : [] }
+        );
+        const compAssessed = assessCompanions(withNumbers, tour.departure_date);
+        for (const w of compAssessed.warnings) if (!passportWarnings.includes(w)) passportWarnings.push(w);
+        const companionsStored = companionsForStorage(compAssessed.companions);
+        statements.push({
+          sql: `INSERT INTO registrations(tour_id,customer_id,real_name,phone,people,companions,companions_json,passport_status,passport_expiry,taiwan_permit_status,taiwan_permit_expiry,dietary_json,note,custom_answers_json,room_type,roommate_name,pickup_needed,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(tour_id,customer_id) DO UPDATE SET real_name=excluded.real_name,phone=excluded.phone,people=excluded.people,
+          companions=excluded.companions,companions_json=excluded.companions_json,passport_status=excluded.passport_status,passport_expiry=excluded.passport_expiry,
+          taiwan_permit_status=excluded.taiwan_permit_status,taiwan_permit_expiry=excluded.taiwan_permit_expiry,
+          dietary_json=excluded.dietary_json,note=excluded.note,custom_answers_json=excluded.custom_answers_json,
+          room_type=excluded.room_type,roommate_name=excluded.roommate_name,
+          pickup_needed=COALESCE(excluded.pickup_needed,registrations.pickup_needed),updated_at=excluded.updated_at`,
+          params: [
+            tourId,
+            customerSession.id,
+            realName,
+            phone,
+            people,
+            companionsSummary(companionsStored),
+            JSON.stringify(companionsStored),
+            passport.status,
+            cleanText(body.passport_expiry, 20) || null,
+            permit.status,
+            cleanText(body.taiwan_permit_expiry, 20) || null,
+            JSON.stringify(dietary),
+            cleanText(body.note, 1e3),
+            JSON.stringify(custom),
+            room.room_type,
+            room.roommate_name,
+            pickupNeed.specified ? pickupNeed.needed : null,
+            nowIso(),
+            nowIso()
+          ]
+        });
+        if (pickupNeed.specified) {
+          const existingPickups = existingReg ? await db.all("SELECT * FROM pickup_requests WHERE registration_id=?", existingReg.id) : [];
+          statements.push(...pickupSyncStatements({
+            registrationId: existingReg?.id || null,
+            tourId,
+            customerId: customerSession.id,
+            people,
+            need: pickupNeed,
+            existingRows: existingPickups
+          }));
+        }
+      }
+      await db.batch(statements);
+      await auditSafe(db, "customer", customerSession.id, "register", "tour", null, { tourIds });
+      for (const d of depositReview)
+        await auditSafe(
+          db,
+          "customer",
+          customerSession.id,
+          "deposit_review_needed",
+          "registration",
+          d.registrationId,
+          { tourId: d.tourId, oldPeople: d.oldPeople, newPeople: d.newPeople }
+        );
+      if (newTitles.length) await notifyAdmins(db, env, {
+        type: "registration",
+        title: "\u65FA\u65C5\u904A\u30FB\u65B0\u767B\u8A18",
+        body: `${realName} \u767B\u8A18 ${newTitles.join("\u3001")}`,
+        url: "/admin#regs",
+        tag: "registration"
+      });
+      else if (depositReview.length) await notifyAdmins(db, env, {
+        type: "registration",
+        title: "\u65FA\u65C5\u904A\u30FB\u8A02\u91D1\u5F85\u78BA\u8A8D",
+        body: `${realName} \u5DF2\u4ED8\u8A02\u91D1\u4F46\u4EBA\u6578\u8B8A\u66F4\uFF08${depositReview.map((d) => d.tourTitle).join("\u3001")}\uFF09\uFF0C\u8ACB\u78BA\u8A8D\u8A02\u91D1\u91D1\u984D`,
+        url: "/admin#regs",
+        tag: "registration"
+      });
+      return securityHeaders(json({
+        ok: true,
+        titles,
+        passportWarnings,
+        depositNeedsReview: depositReview.length > 0,
+        depositReviewTours: depositReview.map((d) => d.tourTitle)
+      }));
+    }
+    if (method === "GET" && path === "/api/my/registration-profile") {
+      requireCustomer(customerSession);
+      const regs = await db.all("SELECT * FROM registrations WHERE customer_id=? ORDER BY updated_at DESC,id DESC", customerSession.id);
+      if (!regs.length) return securityHeaders(json({ profile: null }));
+      const r = regs[0];
+      const pickupRow = await db.one("SELECT need_type,address FROM pickup_requests WHERE registration_id=? AND leg='out'", r.id);
+      return securityHeaders(json({ profile: {
+        ...parseJson(r.custom_answers_json, {}),
+        tour_ids: regs.map((x) => x.tour_id),
+        real_name: r.real_name,
+        phone: r.phone,
+        people: r.people,
+        companions: r.companions,
+        // Document numbers are leader-only; never send them to guest pages.
+        companions_detail: parseCompanionsJson(r).map(({ passport_number, taiwan_permit_number, ...c }) => c),
+        passport_status: r.passport_status,
+        passport_expiry: r.passport_expiry || "",
+        taiwan_permit_status: r.taiwan_permit_status || "",
+        taiwan_permit_expiry: r.taiwan_permit_expiry || "",
+        dietary: parseJson(r.dietary_json, []),
+        note: r.note,
+        room_type: r.room_type || "unspecified",
+        roommate_name: r.roommate_name || "",
+        pickup_needed: effectivePickupNeeded({ ...r, pickup_need_type: pickupRow?.need_type }) === null ? "" : effectivePickupNeeded({ ...r, pickup_need_type: pickupRow?.need_type }) ? "need" : "none",
+        pickup_address: pickupRow?.address || ""
+      } }));
+    }
+    if (method === "GET" && path === "/api/my/pickups") {
+      requireCustomer(customerSession);
+      const registrations = await db.all(`SELECT r.id,r.tour_id,r.real_name,r.phone,r.people,r.pickup_needed,t.title AS tour_title
+        FROM registrations r JOIN tours t ON t.id=r.tour_id WHERE r.customer_id=? AND t.status!='archived' ORDER BY t.departure_date IS NULL,t.departure_date`, customerSession.id);
+      const rows = await db.all(`SELECT p.*,v.vehicle_no,v.vehicle_type,v.plate,v.driver_name,v.driver_phone,v.seats
+        FROM pickup_requests p LEFT JOIN vehicles v ON v.id=p.vehicle_id
+        JOIN tours t ON t.id=p.tour_id WHERE p.customer_id=? AND t.status!='archived'`, customerSession.id);
+      const pickups = rows.map((p) => ({ ...pickupView(p), vehicle: p.vehicle_id ? { vehicle_no: p.vehicle_no, vehicle_type: p.vehicle_type, plate: p.plate, driver_name: p.driver_name, driver_phone: p.driver_phone, seats: p.seats } : null }));
+      return securityHeaders(json({ registrations, pickups }));
+    }
+    const pickupBoth = path.match(/^\/api\/my\/pickups\/(\d+)\/both$/);
+    if (method === "PUT" && pickupBoth) {
+      requireCustomer(customerSession);
+      rateLimit(`pickup:${customerSession.line_user_id}`, 30);
+      const body = await readBody(req);
+      checkCsrf(req, customerSession, body);
+      const reg = await db.one("SELECT * FROM registrations WHERE id=? AND customer_id=?", Number(pickupBoth[1]), customerSession.id);
+      if (!reg) throw notFound("\u5C1A\u672A\u627E\u5230\u4F60\u7684\u767B\u8A18\u8CC7\u6599\uFF0C\u8ACB\u5148\u5B8C\u6210\u610F\u9858\u767B\u8A18\u6216\u806F\u7D61\u9818\u968A");
+      assertTourPickupOpen(await db.one("SELECT * FROM tours WHERE id=?", reg.tour_id));
+      if (!["need", "none"].includes(body.need_type)) throw bad("\u63A5\u9001\u9700\u6C42\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u9078\u64C7\u9700\u8981\u6216\u4E0D\u9700\u8981\u4F86\u56DE\u63A5\u9001");
+      const needType = body.need_type;
+      const address = cleanText(body.address, 300);
+      if (needType === "need" && !address) throw bad("\u8ACB\u586B\u63A5\u9001\u5730\u5740\uFF08\u51FA\u767C\u8207\u56DE\u7A0B\u540C\u4E00\u500B\u5730\u5740\uFF09");
+      const legs = [
+        { leg: "out", people: toInt(body.out_people, reg.people), luggage: toInt(body.out_luggage, 0) },
+        { leg: "back", people: toInt(body.back_people, reg.people), luggage: toInt(body.back_luggage, 0) }
+      ];
+      for (const l of legs) {
+        if (l.people < 1 || l.people > 30) throw bad("\u642D\u8ECA\u4EBA\u6578\u4E0D\u6B63\u78BA");
+        if (l.luggage < 0 || l.luggage > 50) throw bad("\u884C\u674E\u4EF6\u6578\u4E0D\u6B63\u78BA");
+      }
+      const special = JSON.stringify(Array.isArray(body.special) ? body.special : []);
+      const note = cleanText(body.note, 500);
+      const existingRows = await db.all("SELECT * FROM pickup_requests WHERE registration_id=?", reg.id);
+      const byLeg = Object.fromEntries(existingRows.map((r) => [r.leg, r]));
+      const addressChanged = existingRows.some((r) => r.need_type !== needType || (r.address || "") !== address);
+      const statements = [];
+      for (const l of legs) {
+        const existing = byLeg[l.leg];
+        const detailsChanged = !existing || existing.people !== l.people || existing.luggage !== l.luggage || existing.special_json !== special || existing.note !== note;
+        let status, vehicleId = null, pickupTime = null, notifiedAt = null, acknowledgedAt = null;
+        if (needType === "none") status = "not_needed";
+        else if (addressChanged || !existing || existing.status !== "assigned") status = "pending";
+        else {
+          status = "assigned";
+          vehicleId = existing.vehicle_id;
+          pickupTime = existing.pickup_time;
+          notifiedAt = detailsChanged ? null : existing.notified_at;
+          acknowledgedAt = detailsChanged ? null : existing.acknowledged_at || null;
+        }
+        statements.push({
+          sql: `INSERT INTO pickup_requests(registration_id,tour_id,customer_id,leg,need_type,address,people,luggage,special_json,note,status,vehicle_id,pickup_time,notified_at,acknowledged_at,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(registration_id,leg) DO UPDATE SET need_type=excluded.need_type,address=excluded.address,people=excluded.people,
+          luggage=excluded.luggage,special_json=excluded.special_json,note=excluded.note,status=excluded.status,vehicle_id=excluded.vehicle_id,
+          pickup_time=excluded.pickup_time,notified_at=excluded.notified_at,acknowledged_at=excluded.acknowledged_at,updated_at=excluded.updated_at`,
+          params: [reg.id, reg.tour_id, customerSession.id, l.leg, needType, address, l.people, l.luggage, special, note, status, vehicleId, pickupTime, notifiedAt, acknowledgedAt, nowIso(), nowIso()]
+        });
+      }
+      statements.push({
+        sql: "UPDATE registrations SET pickup_needed=?,updated_at=? WHERE id=?",
+        params: [needType === "need" ? 1 : 0, nowIso(), reg.id]
+      });
+      await db.batch(statements);
+      const saved = (await db.all("SELECT * FROM pickup_requests WHERE registration_id=? ORDER BY leg DESC", reg.id)).map(pickupView);
+      await auditSafe(db, "customer", customerSession.id, "pickup_update_both", "registration", reg.id, { tourId: reg.tour_id, needType, addressChanged });
+      if (!existingRows.length || addressChanged) {
+        const tour = await db.one("SELECT title FROM tours WHERE id=?", reg.tour_id);
+        await notifyAdmins(db, env, {
+          type: "pickup",
+          title: "\u65FA\u65C5\u904A\u30FB\u63A5\u9001\u7570\u52D5",
+          body: `${reg.real_name}\u30FB${tour?.title || "\u5718\u5225"} ${needType === "none" ? "\u53D6\u6D88\u4F86\u56DE\u63A5\u9001" : existingRows.length ? "\u66F4\u6539\u63A5\u9001\u5730\u5740\uFF0C\u4F86\u56DE\u9700\u91CD\u65B0\u6392\u8ECA" : "\u5DF2\u586B\u4F86\u56DE\u63A5\u9001\u5730\u5740"}`,
+          url: "/admin#pickup",
+          tag: "pickup"
+        });
+      }
+      return securityHeaders(json({ ok: true, pickups: saved }));
+    }
+    const pickupAck = path.match(/^\/api\/my\/pickups\/(\d+)\/ack$/);
+    if (method === "POST" && pickupAck) {
+      requireCustomer(customerSession);
+      rateLimit(`pickup-ack:${customerSession.line_user_id}`, 30);
+      const body = await readBody(req);
+      checkCsrf(req, customerSession, body);
+      if (!["out", "back"].includes(body.leg)) throw bad("\u6BB5\u5225\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u9078\u64C7\u51FA\u767C\u6216\u56DE\u7A0B");
+      const reg = await db.one("SELECT * FROM registrations WHERE id=? AND customer_id=?", Number(pickupAck[1]), customerSession.id);
+      if (!reg) throw notFound("\u5C1A\u672A\u627E\u5230\u4F60\u7684\u767B\u8A18\u8CC7\u6599\uFF0C\u8ACB\u5148\u5B8C\u6210\u610F\u9858\u767B\u8A18\u6216\u806F\u7D61\u9818\u968A");
+      const tour = await db.one("SELECT * FROM tours WHERE id=?", reg.tour_id);
+      if (!tour) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
+      if (tour.status === "archived") throw bad("\u6B64\u5718\u5DF2\u5C01\u5B58\uFF0C\u4E0D\u80FD\u518D\u78BA\u8A8D\u63A5\u9001");
+      const p = await db.one("SELECT * FROM pickup_requests WHERE registration_id=? AND leg=?", reg.id, body.leg);
+      if (!p || p.status !== "assigned" || !p.vehicle_id) throw bad("\u9818\u968A\u5C1A\u672A\u6392\u597D\u8ECA\u8F1B\uFF0C\u6392\u597D\u4E26\u901A\u77E5\u5F8C\u624D\u80FD\u78BA\u8A8D\u6536\u5230");
+      if (!p.notified_at) throw bad("\u9818\u968A\u5C1A\u672A\u901A\u77E5\u914D\u8ECA\u8CC7\u8A0A\uFF0C\u6536\u5230\u79C1\u8A0A\u5F8C\u518D\u78BA\u8A8D");
+      if (p.acknowledged_at)
+        return securityHeaders(json({ ok: true, leg: body.leg, acknowledged_at: p.acknowledged_at, already: true }));
+      const ackAt = nowIso();
+      const r = await db.run("UPDATE pickup_requests SET acknowledged_at=?,updated_at=? WHERE id=? AND acknowledged_at IS NULL", ackAt, ackAt, p.id);
+      const after = await db.one("SELECT acknowledged_at FROM pickup_requests WHERE id=?", p.id);
+      if (r.changes) {
+        await auditSafe(db, "customer", customerSession.id, "pickup_ack", "pickup_request", p.id, { tourId: reg.tour_id, leg: body.leg });
+        await notifyAdmins(db, env, {
+          type: "pickup",
+          title: "\u65FA\u65C5\u904A\u30FB\u5BA2\u4EBA\u5DF2\u78BA\u8A8D\u914D\u8ECA",
+          body: `${reg.real_name}\u30FB${tour.title} ${body.leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B"}\u63A5\u9001\u5DF2\u78BA\u8A8D\u6536\u5230`,
+          url: "/admin#pickup",
+          tag: "pickup-ack"
+        });
+      }
+      return securityHeaders(json({ ok: true, leg: body.leg, acknowledged_at: after.acknowledged_at, already: !r.changes }));
+    }
+    if (method === "PUT" && /^\/api\/my\/pickups\/\d+\/(out|back)$/.test(path)) {
+      return securityHeaders(json({
+        ok: false,
+        code: "gone",
+        message: "\u55AE\u6BB5\u63A5\u9001\u5DF2\u505C\u7528\uFF0C\u8ACB\u7528\u4F86\u56DE\u7D81\u5B9A\u63A5\u9001\uFF08\u51FA\u767C\u8207\u56DE\u7A0B\u540C\u4E00\u500B\u5730\u5740\uFF09"
+      }, 410));
+    }
+    if (method === "POST" && path === "/api/line/webhook") {
+      const raw = await req.text();
+      if (raw.length > 1e6) throw bad("Webhook \u8CC7\u6599\u592A\u5927");
+      const ok = await verifyWebhookSignature(raw, req.headers.get("x-line-signature"), env.LINE_CHANNEL_SECRET);
+      if (!ok) throw unauthorized("LINE Webhook \u7C3D\u7AE0\u9A57\u8B49\u5931\u6557");
+      const payload = parseJson(raw, { events: [] });
+      await db.run(
+        "DELETE FROM settings WHERE key LIKE 'webhook_seen_%' AND value<?",
+        new Date(Date.now() - 7 * 864e5).toISOString()
+      ).catch(() => {
+      });
+      for (const ev of payload.events || []) {
+        const seenKey = ev.webhookEventId ? "webhook_seen_" + cleanText(ev.webhookEventId, 200) : null;
+        if (seenKey) {
+          const seen = await db.one("SELECT value FROM settings WHERE key=?", seenKey).catch(() => null);
+          if (seen) continue;
+        }
+        const uid = ev.source?.userId || null;
+        let keyword = null;
+        if (ev.type === "follow" && uid) await upsertCustomer(db, uid, "LINE \u5BA2\u4EBA", null, "following");
+        if (ev.type === "unfollow" && uid) {
+          const c = await db.one("SELECT * FROM customers WHERE line_user_id=?", uid);
+          if (c) await db.run("UPDATE customers SET follow_status='blocked',updated_at=? WHERE id=?", nowIso(), c.id);
+        }
+        if (ev.type === "message" && ev.message?.type === "text") {
+          const text = String(ev.message.text || "");
+          keyword = ["\u6700\u65B0\u884C\u7A0B", "\u610F\u9858\u767B\u8A18", "\u6A5F\u5834\u63A5\u9001", "\u806F\u7D61\u9818\u968A"].find((k) => text.includes(k)) || null;
+          if (text.trim() === "\u806F\u7D61\u9818\u968A") keyword = "\u806F\u7D61\u9818\u968A";
+          else if (keyword === "\u806F\u7D61\u9818\u968A") keyword = null;
+          if (uid) await upsertCustomer(db, uid, "LINE \u5BA2\u4EBA", null, null);
+        }
+        await db.run("INSERT INTO webhook_events(event_type,line_user_id,keyword,created_at) VALUES(?,?,?,?)", ev.type || "unknown", uid, keyword, nowIso());
+        if (keyword === "\u806F\u7D61\u9818\u968A") {
+          const c = uid ? await db.one("SELECT display_name FROM customers WHERE line_user_id=?", uid) : null;
+          await notifyAdmins(db, env, {
+            type: "contact",
+            title: "\u65FA\u65C5\u904A\u30FB\u806F\u7D61\u9818\u968A",
+            body: `${c?.display_name && c.display_name !== "LINE \u5BA2\u4EBA" ? c.display_name : "\u6709\u5BA2\u4EBA"} \u9EDE\u4E86\u806F\u7D61\u9818\u968A\uFF0C\u8ACB\u5230\u5B98\u65B9\u5E33\u865F\u56DE\u8986`,
+            url: "/admin",
+            tag: "contact"
+          });
+        }
+        if (seenKey) await db.run("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", seenKey, nowIso());
+      }
+      return securityHeaders(json({ ok: true }));
+    }
+    if (method === "GET" && path === "/admin/login") {
+      const s = await getAdminSession(db, cookies[ADMIN_COOKIE]);
+      if (s) return securityHeaders(redirect("/admin"));
+      return securityHeaders(html(adminLoginPage()));
+    }
+    if (method === "POST" && path === "/admin/login") {
+      rateLimit(`admin-login:${clientIp(req)}`, 10);
+      const body = await readBody(req);
+      const user = await db.one("SELECT * FROM admin_users WHERE email=? AND active=1", cleanText(body.email, 200).toLowerCase());
+      if (!user || !await verifyPassword(String(body.password || ""), user.password_hash)) {
+        return securityHeaders(html(adminLoginPage("Email \u6216\u5BC6\u78BC\u4E0D\u6B63\u78BA"), 401));
+      }
+      const session = await createAdminSession(db, user.id);
+      await auditSafe(db, "admin", user.id, "login", "admin_user", user.id, {});
+      return securityHeaders(redirect("/admin", { "set-cookie": cookie(ADMIN_COOKIE, session.token, 7 * 86400) }));
+    }
+    const admin = await getAdminSession(db, cookies[ADMIN_COOKIE]);
+    if (method === "POST" && path === "/admin/logout") {
+      requireAdmin(admin);
+      const body = await readBody(req);
+      checkCsrf(req, admin, body);
+      await db.run("DELETE FROM admin_sessions WHERE token_hash=?", await sha256Hex(cookies[ADMIN_COOKIE]));
+      return securityHeaders(redirect("/admin/login", { "set-cookie": clearCookie(ADMIN_COOKIE) }));
+    }
+    if (method === "GET" && path === "/admin") {
+      if (!admin) return securityHeaders(redirect("/admin/login"));
+      return securityHeaders(html(adminPage(admin, { updateConfigured: updateConfigured(env) })));
+    }
+    if (path.startsWith("/api/admin/")) {
+      requireAdmin(admin);
+      const body = method === "GET" ? {} : await readBody(req);
+      if (method !== "GET") checkCsrf(req, admin, body);
+      if (method === "GET" && path === "/api/admin/bootstrap") {
+        const tours = await db.all(`SELECT t.*,(SELECT COUNT(*) FROM registrations r WHERE r.tour_id=t.id) AS registration_count
+          FROM tours t ORDER BY t.status='archived',t.departure_date IS NULL,t.departure_date,t.id DESC`);
+        let registrations = await db.all(`SELECT r.*,t.title AS tour_title,t.departure_date AS tour_departure_date,c.display_name AS line_display_name,c.follow_status,(c.line_user_id LIKE 'manual:%') AS is_manual,
+          (SELECT p.address FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_address,
+          (SELECT p.need_type FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_need_type
+          FROM registrations r JOIN tours t ON t.id=r.tour_id JOIN customers c ON c.id=r.customer_id ORDER BY r.created_at DESC`);
+        const depositAudits = await db.all(`SELECT entity_id,action,created_at FROM audit_logs
+          WHERE entity='registration' AND action IN ('deposit_review_needed','deposit') ORDER BY id`);
+        const depositFlag = /* @__PURE__ */ new Map();
+        for (const a of depositAudits) depositFlag.set(a.entity_id, a.action === "deposit_review_needed");
+        const roomPairing = roomPairingByReg(registrations);
+        registrations = registrations.map((r) => ({
+          ...r,
+          room_pairing: roomPairing.get(r.id) || { status: "unspecified", label: "\u7531\u9818\u968A\u5B89\u6392", partnerId: null },
+          deposit_needs_review: r.deposit_status === "paid" && !!depositFlag.get(r.id),
+          companions_detail: assessCompanions(parseCompanionsJson(r), r.tour_departure_date).companions,
+          passport_assessment: assessPassport(r.passport_status, r.passport_expiry, r.tour_departure_date, "\u8B77\u7167"),
+          taiwan_permit_assessment: assessPassport(r.taiwan_permit_status, r.taiwan_permit_expiry, r.tour_departure_date, "\u53F0\u80DE\u8B49")
+        }));
+        const vehicles = await db.all("SELECT * FROM vehicles ORDER BY tour_id,leg,id");
+        const pickups = (await db.all(`SELECT p.*,r.real_name,c.display_name AS line_display_name,t.title AS tour_title
+          FROM pickup_requests p JOIN registrations r ON r.id=p.registration_id JOIN customers c ON c.id=p.customer_id
+          JOIN tours t ON t.id=p.tour_id ORDER BY p.tour_id,p.leg,p.id`)).map(pickupView);
+        const driverTemplates = await db.all("SELECT * FROM driver_templates ORDER BY active DESC,id DESC");
+        const formFields = (await db.all("SELECT * FROM form_fields ORDER BY sort_order,id")).map((f) => OPTIONAL_DOC_FIELD_KEYS.has(f.field_key) ? { ...f, required: 0 } : f);
+        const formVersions = await db.all("SELECT id,version_no,note,created_at FROM form_versions ORDER BY version_no DESC");
+        const campaigns = await db.all(`SELECT c.*,
+          (SELECT COUNT(*) FROM deliveries d WHERE d.campaign_id=c.id AND d.status='sent') AS sent_count,
+          (SELECT COUNT(*) FROM deliveries d WHERE d.campaign_id=c.id AND d.status='failed') AS failed_count,
+          (SELECT COUNT(*) FROM deliveries d WHERE d.campaign_id=c.id AND d.status='blocked') AS blocked_count
+          FROM campaigns c ORDER BY c.id DESC LIMIT 30`);
+        return securityHeaders(json({
+          user: { id: admin.id, displayName: admin.display_name, role: admin.role },
+          tours,
+          registrations,
+          vehicles,
+          pickups,
+          driverTemplates,
+          formFields,
+          formVersions,
+          campaigns,
+          usage: await usageInfo(db, env)
+        }));
+      }
+      if (method === "GET" && path === "/api/admin/usage") return securityHeaders(json(await usageInfo(db, env)));
+      if (method === "GET" && path === "/api/admin/update/check") {
+        requireOwner(admin);
+        return securityHeaders(json(await checkForUpdate(env)));
+      }
+      if (method === "POST" && path === "/api/admin/update/apply") {
+        requireOwner(admin);
+        const version = cleanText(body.version, 20);
+        if (!version) throw bad("\u8ACB\u5148\u6AA2\u67E5\u66F4\u65B0\uFF0C\u518D\u6309\u7ACB\u5373\u66F4\u65B0");
+        const result = await applyUpdate({ db, env, adminId: admin.id, expectedVersion: version });
+        return securityHeaders(json(result));
+      }
+      if (method === "GET" && path === "/api/admin/push/config") {
+        let count = 0;
+        try {
+          count = (await db.one("SELECT COUNT(*) AS n FROM push_subscriptions WHERE admin_id=?", admin.id))?.n || 0;
+        } catch {
+        }
+        return securityHeaders(json({ vapidPublicKey: env.VAPID_PUBLIC_KEY || "", configured: !!(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY), subscriptions: count }));
+      }
+      if (method === "POST" && path === "/api/admin/push/subscribe") {
+        const sub = body.subscription || {};
+        const endpoint = cleanText(sub.endpoint, 2e3);
+        const p256dh = cleanText(sub.keys?.p256dh, 300);
+        const auth = cleanText(sub.keys?.auth, 300);
+        let endpointUrl;
+        try {
+          endpointUrl = new URL(endpoint);
+        } catch {
+          throw bad("\u63A8\u64AD\u8A02\u95B1\u7DB2\u5740\u4E0D\u6B63\u78BA");
+        }
+        if (endpointUrl.protocol !== "https:" || b64urlToBytes(p256dh).length !== 65 || b64urlToBytes(auth).length < 16)
+          throw bad("\u63A8\u64AD\u8A02\u95B1\u8CC7\u6599\u4E0D\u6B63\u78BA");
+        const events = JSON.stringify(normalizePushEvents(body.events));
+        const userAgent = cleanText(req.headers.get("user-agent") || "", 300);
+        const deviceId = cleanText(body.device_id, 200) || null;
+        if (deviceId) await db.run("DELETE FROM push_subscriptions WHERE admin_id=? AND device_id=? AND endpoint<>?", admin.id, deviceId, endpoint);
+        await db.run(
+          `INSERT INTO push_subscriptions(admin_id,endpoint,p256dh,auth,events_json,user_agent,device_id,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(endpoint) DO UPDATE SET admin_id=excluded.admin_id,p256dh=excluded.p256dh,auth=excluded.auth,
+          events_json=excluded.events_json,user_agent=excluded.user_agent,
+          device_id=COALESCE(excluded.device_id,push_subscriptions.device_id),updated_at=excluded.updated_at`,
+          admin.id,
+          endpoint,
+          p256dh,
+          auth,
+          events,
+          userAgent,
+          deviceId,
+          nowIso(),
+          nowIso()
+        );
+        return securityHeaders(json({ ok: true, events: JSON.parse(events) }));
+      }
+      if (method === "POST" && path === "/api/admin/push/unsubscribe") {
+        await db.run("DELETE FROM push_subscriptions WHERE endpoint=? AND admin_id=?", cleanText(body.endpoint, 2e3), admin.id);
+        return securityHeaders(json({ ok: true }));
+      }
+      if (method === "POST" && path === "/api/admin/push/status") {
+        const row = await db.one(
+          "SELECT events_json FROM push_subscriptions WHERE endpoint=? AND admin_id=?",
+          cleanText(body.endpoint, 2e3),
+          admin.id
+        ).catch(() => null);
+        return securityHeaders(json({ subscribed: !!row, events: row ? parseJson(row.events_json, []) : null }));
+      }
+      if (method === "POST" && path === "/api/admin/push/test") {
+        if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) throw bad("PWA \u63A8\u64AD\u91D1\u9470\u5C1A\u672A\u8A2D\u5B9A\uFF0C\u8ACB\u5148\u57F7\u884C setup-vapid \u8173\u672C");
+        const rows = await db.all("SELECT * FROM push_subscriptions WHERE admin_id=?", admin.id);
+        if (!rows.length) throw bad("\u9019\u53F0\u88DD\u7F6E\u5C1A\u672A\u958B\u555F\u901A\u77E5");
+        const result = await notifyAdmins(db, env, {
+          type: "test",
+          title: "\u65FA\u65C5\u904A\u30FB\u6E2C\u8A66\u901A\u77E5",
+          body: "PWA \u63A8\u64AD\u6B63\u5E38\uFF0C\u4E4B\u5F8C\u65B0\u767B\u8A18\u6703\u9019\u6A23\u901A\u77E5\u4F60",
+          url: "/admin",
+          tag: "push-test",
+          adminId: admin.id
+        });
+        return securityHeaders(json({ ok: true, ...result }));
+      }
+      if (method === "POST" && path === "/api/admin/tours") {
+        const title = cleanText(body.title, 120);
+        if (!title) throw bad("\u8ACB\u586B\u5718\u540D");
+        const depDate = cleanDateField(body.departure_date, "\u51FA\u767C"), retDate = cleanDateField(body.return_date, "\u56DE\u7A0B");
+        if (depDate && retDate && retDate < depDate) throw bad("\u56DE\u7A0B\u65E5\u671F\u4E0D\u80FD\u65E9\u65BC\u51FA\u767C\u65E5\u671F");
+        if (body.status !== void 0 && !["draft", "published", "closed", "archived"].includes(body.status)) throw bad("\u5718\u5225\u72C0\u614B\u4E0D\u6B63\u78BA");
+        const status = body.status || "draft";
+        if ((status === "published" || body.registration_open) && (!depDate || !retDate)) throw bad("\u767C\u5E03\u6216\u958B\u653E\u767B\u8A18\u524D\uFF0C\u8ACB\u5148\u586B\u51FA\u767C\u8207\u56DE\u7A0B\u65E5\u671F\uFF1B\u6C92\u586B\u65E5\u671F\u53EA\u80FD\u5B58\u8349\u7A3F");
+        if ((status === "published" || body.registration_open) && depDate < taipeiToday()) throw bad("\u51FA\u767C\u65E5\u671F\u5DF2\u904E\uFF0C\u4E0D\u80FD\u767C\u5E03\u6216\u958B\u653E\u767B\u8A18\uFF1B\u904E\u53BB\u7684\u5718\u53EA\u80FD\u5B58\u8349\u7A3F");
+        const r = await db.run(
+          `INSERT INTO tours(slug,title,destination,departure_date,return_date,summary,itinerary,itinerary_url,notes,status,registration_open,created_by,created_at,updated_at,archived_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          slugify(title),
+          title,
+          cleanText(body.destination, 120),
+          depDate,
+          retDate,
+          cleanText(body.summary, 2e3),
+          cleanText(body.itinerary, 8e3),
+          cleanItineraryUrl(body.itinerary_url),
+          cleanText(body.notes, 4e3),
+          status,
+          body.registration_open && status === "published" ? 1 : 0,
+          admin.id,
+          nowIso(),
+          nowIso(),
+          status === "archived" ? nowIso() : null
+        );
+        await auditSafe(db, "admin", admin.id, "create", "tour", r.lastRowId, { title });
+        return securityHeaders(json({ ok: true, id: r.lastRowId }, 201));
+      }
+      const tourMatch = path.match(/^\/api\/admin\/tours\/(\d+)(?:\/(copy|status))?$/);
+      if (tourMatch) {
+        const id = Number(tourMatch[1]);
+        const tour = await db.one("SELECT * FROM tours WHERE id=?", id);
+        if (!tour) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
+        if (method === "PUT" && !tourMatch[2]) {
+          const title = cleanText(body.title, 120);
+          if (!title) throw bad("\u8ACB\u586B\u5718\u540D");
+          const depDate = cleanDateField(body.departure_date, "\u51FA\u767C"), retDate = cleanDateField(body.return_date, "\u56DE\u7A0B");
+          if (depDate && retDate && retDate < depDate) throw bad("\u56DE\u7A0B\u65E5\u671F\u4E0D\u80FD\u65E9\u65BC\u51FA\u767C\u65E5\u671F");
+          if (body.status !== void 0 && !["draft", "published", "closed", "archived"].includes(body.status)) throw bad("\u5718\u5225\u72C0\u614B\u4E0D\u6B63\u78BA");
+          const status = body.status || tour.status;
+          if ((status === "published" || body.registration_open) && (!depDate || !retDate)) throw bad("\u767C\u5E03\u6216\u958B\u653E\u767B\u8A18\u524D\uFF0C\u8ACB\u5148\u586B\u51FA\u767C\u8207\u56DE\u7A0B\u65E5\u671F\uFF1B\u6C92\u586B\u65E5\u671F\u53EA\u80FD\u5B58\u8349\u7A3F");
+          if ((status === "published" || body.registration_open) && depDate < taipeiToday()) throw bad("\u51FA\u767C\u65E5\u671F\u5DF2\u904E\uFF0C\u4E0D\u80FD\u767C\u5E03\u6216\u958B\u653E\u767B\u8A18\uFF1B\u904E\u53BB\u7684\u5718\u53EA\u80FD\u5B58\u8349\u7A3F");
+          const statements = [{
+            sql: `UPDATE tours SET title=?,destination=?,departure_date=?,return_date=?,summary=?,itinerary=?,itinerary_url=?,notes=?,status=?,
+            registration_open=?,updated_at=?,archived_at=? WHERE id=?`,
+            params: [
+              title,
+              cleanText(body.destination, 120),
+              depDate,
+              retDate,
+              cleanText(body.summary, 2e3),
+              cleanText(body.itinerary, 8e3),
+              cleanItineraryUrl(body.itinerary_url),
+              cleanText(body.notes, 4e3),
+              status,
+              body.registration_open && status === "published" ? 1 : 0,
+              nowIso(),
+              status === "archived" ? tour.archived_at || nowIso() : null,
+              id
+            ]
+          }];
+          if (title !== tour.title || depDate !== tour.departure_date || retDate !== tour.return_date)
+            statements.push({
+              sql: "UPDATE pickup_requests SET notified_at=NULL,acknowledged_at=NULL,updated_at=? WHERE tour_id=? AND status='assigned' AND (notified_at IS NOT NULL OR acknowledged_at IS NOT NULL)",
+              params: [nowIso(), id]
+            });
+          await db.batch(statements);
+          await auditSafe(db, "admin", admin.id, "update", "tour", id, { title, status });
+          return securityHeaders(json({ ok: true }));
+        }
+        if (method === "POST" && tourMatch[2] === "copy") {
+          const r = await db.run(
+            `INSERT INTO tours(slug,title,destination,departure_date,return_date,summary,itinerary,itinerary_url,notes,status,registration_open,created_by,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?, 'draft',0,?,?,?)`,
+            slugify(tour.title + " copy"),
+            tour.title + "\uFF08\u8907\u88FD\uFF09",
+            tour.destination,
+            tour.departure_date,
+            tour.return_date,
+            tour.summary,
+            tour.itinerary,
+            tour.itinerary_url || "",
+            tour.notes,
+            admin.id,
+            nowIso(),
+            nowIso()
+          );
+          await auditSafe(db, "admin", admin.id, "copy", "tour", r.lastRowId, { from: id });
+          return securityHeaders(json({ ok: true, id: r.lastRowId }, 201));
+        }
+        if (method === "POST" && tourMatch[2] === "status") {
+          const status = body.status;
+          if (!["draft", "published", "closed", "archived"].includes(status)) throw bad("\u72C0\u614B\u4E0D\u6B63\u78BA");
+          if (status === "published" && (!tour.departure_date || !tour.return_date)) throw bad("\u6B64\u5718\u9084\u6C92\u586B\u51FA\u767C\uFF0F\u56DE\u7A0B\u65E5\u671F\uFF0C\u4E0D\u80FD\u767C\u5E03\u958B\u5718\uFF1B\u8ACB\u5148\u7DE8\u8F2F\u586B\u65E5\u671F");
+          if (status === "published" && tour.departure_date < taipeiToday()) throw bad("\u6B64\u5718\u51FA\u767C\u65E5\u671F\u5DF2\u904E\uFF0C\u4E0D\u80FD\u767C\u5E03\u958B\u5718\uFF1B\u8ACB\u5148\u7DE8\u8F2F\u6539\u65E5\u671F");
+          const count = await db.one("SELECT COUNT(*) AS n FROM registrations WHERE tour_id=?", id);
+          await db.run(
+            "UPDATE tours SET status=?,registration_open=?,archived_at=?,updated_at=? WHERE id=?",
+            status,
+            status === "published" ? tour.registration_open : 0,
+            status === "archived" ? nowIso() : null,
+            nowIso(),
+            id
+          );
+          await auditSafe(db, "admin", admin.id, "status", "tour", id, { status, registrationCount: count.n });
+          return securityHeaders(json({ ok: true, registrationCount: count.n }));
+        }
+      }
+      const depMatch = path.match(/^\/api\/admin\/registrations\/(\d+)\/deposit$/);
+      if (method === "PUT" && depMatch) {
+        if (!["unpaid", "paid", "refunded"].includes(body.deposit_status)) throw bad("\u8A02\u91D1\u72C0\u614B\u4E0D\u6B63\u78BA");
+        const r = await db.run("UPDATE registrations SET deposit_status=?,updated_at=? WHERE id=?", body.deposit_status, nowIso(), Number(depMatch[1]));
+        if (!r.changes) throw notFound("\u627E\u4E0D\u5230\u767B\u8A18\u8CC7\u6599");
+        await auditSafe(db, "admin", admin.id, "deposit", "registration", Number(depMatch[1]), { status: body.deposit_status });
+        return securityHeaders(json({ ok: true }));
+      }
+      const regEditMatch = path.match(/^\/api\/admin\/registrations\/(\d+)$/);
+      if (method === "PUT" && regEditMatch) {
+        const id = Number(regEditMatch[1]);
+        const reg = await db.one("SELECT r.*,t.departure_date AS tour_departure_date FROM registrations r JOIN tours t ON t.id=r.tour_id WHERE r.id=?", id);
+        if (!reg) throw notFound("\u627E\u4E0D\u5230\u767B\u8A18\u8CC7\u6599");
+        const realName = cleanText(body.real_name, 80);
+        if (!realName) throw bad("\u8ACB\u586B\u5831\u540D\u59D3\u540D\uFF08\u672C\u540D\uFF09");
+        const phone = normalizePhone(body.phone);
+        if (!validTaiwanMobile(phone)) throw bad("\u624B\u6A5F\u865F\u78BC\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u586B 09 \u958B\u982D 10 \u78BC");
+        const people = toInt(body.people, reg.people);
+        if (people < 1 || people > 20) throw bad("\u53C3\u52A0\u4EBA\u6578\u9700\u4ECB\u65BC 1 \u5230 20");
+        for (const [statusKey, expiryKey, label] of [["passport_status", "passport_expiry", "\u8B77\u7167"], ["taiwan_permit_status", "taiwan_permit_expiry", "\u53F0\u80DE\u8B49"]]) {
+          if (!DOC_STATUSES.includes(cleanText(body[statusKey], 80))) throw bad(label + "\u72C0\u614B\u4E0D\u6B63\u78BA");
+          cleanDateField(body[expiryKey], label + "\u6548\u671F");
+        }
+        const passportNumber = cleanDocNumber(body.passport_number, "\u8B77\u7167");
+        const permitNumber = cleanDocNumber(body.taiwan_permit_number, "\u53F0\u80DE\u8B49");
+        const companionsInput = validateCompanions(body.companions_detail, people, { allowNumbers: true });
+        const compAssessed = assessCompanions(companionsInput, reg.tour_departure_date);
+        const companionsStored = companionsForStorage(compAssessed.companions);
+        const passport = assessPassport(body.passport_status, body.passport_expiry, reg.tour_departure_date, "\u8B77\u7167");
+        const permit = assessPassport(body.taiwan_permit_status, body.taiwan_permit_expiry, reg.tour_departure_date, "\u53F0\u80DE\u8B49");
+        const dietaryField = await db.one("SELECT * FROM form_fields WHERE field_key='dietary'");
+        const dietaryOptions = dietaryField ? parseJson(dietaryField.options_json, []) : [];
+        const dietary = (Array.isArray(body.dietary) ? body.dietary : body.dietary ? [body.dietary] : []).map((x) => cleanText(x, 80)).filter(Boolean);
+        if (dietaryOptions.length && dietary.some((x) => !dietaryOptions.map(String).includes(x))) throw bad("\u98F2\u98DF\u7981\u5FCC\u9078\u9805\u4E0D\u6B63\u78BA");
+        const depositStatus = body.deposit_status === void 0 ? reg.deposit_status : body.deposit_status;
+        if (!["unpaid", "paid", "refunded"].includes(depositStatus)) throw bad("\u8A02\u91D1\u72C0\u614B\u4E0D\u6B63\u78BA");
+        const room = validateRoom(body, reg);
+        if (room.room_type === "double" && normName(room.roommate_name) === normName(realName)) throw bad("\u540C\u623F\u5BA2\u4EBA\u4E0D\u80FD\u586B\u81EA\u5DF1\uFF0C\u8ACB\u586B\u5C0D\u65B9\u59D3\u540D");
+        const pickupNeed = parsePickupNeed(body);
+        const editStatements = [{
+          sql: `UPDATE registrations SET real_name=?,phone=?,people=?,companions=?,companions_json=?,
+          passport_status=?,passport_expiry=?,passport_number=?,taiwan_permit_status=?,taiwan_permit_expiry=?,taiwan_permit_number=?,
+          dietary_json=?,note=?,deposit_status=?,room_type=?,roommate_name=?,pickup_needed=?,updated_at=? WHERE id=?`,
+          params: [
+            realName,
+            phone,
+            people,
+            companionsSummary(companionsStored),
+            JSON.stringify(companionsStored),
+            passport.status,
+            cleanText(body.passport_expiry, 20) || null,
+            passportNumber || null,
+            permit.status,
+            cleanText(body.taiwan_permit_expiry, 20) || null,
+            permitNumber || null,
+            JSON.stringify(dietary),
+            cleanText(body.note, 1e3),
+            depositStatus,
+            room.room_type,
+            room.roommate_name,
+            pickupNeed.specified ? pickupNeed.needed : reg.pickup_needed ?? null,
+            nowIso(),
+            id
+          ]
+        }];
+        if (pickupNeed.specified) {
+          const existingPickups = await db.all("SELECT * FROM pickup_requests WHERE registration_id=?", id);
+          editStatements.push(...pickupSyncStatements({
+            registrationId: id,
+            tourId: reg.tour_id,
+            customerId: reg.customer_id,
+            people,
+            need: pickupNeed,
+            existingRows: existingPickups
+          }));
+        }
+        await db.batch(editStatements);
+        await auditSafe(
+          db,
+          "admin",
+          admin.id,
+          "update_registration",
+          "registration",
+          id,
+          {
+            tourId: reg.tour_id,
+            people,
+            companions: companionsStored.length,
+            passportNumberSet: !!passportNumber,
+            permitNumberSet: !!permitNumber
+          }
+        );
+        if (body.deposit_status !== void 0)
+          await auditSafe(db, "admin", admin.id, "deposit", "registration", id, { status: depositStatus });
+        return securityHeaders(json({
+          ok: true,
+          passportWarnings: [passport.warning, permit.warning, ...compAssessed.warnings].filter(Boolean)
+        }));
+      }
+      if (method === "POST" && path === "/api/admin/registrations/manual") {
+        const tourId = toInt(body.tour_id);
+        const tour = tourId ? await db.one("SELECT * FROM tours WHERE id=?", tourId) : null;
+        if (!tour) throw bad("\u8ACB\u9078\u64C7\u5718\u5225");
+        if (tour.status === "archived") throw bad("\u6B64\u5718\u5DF2\u5C01\u5B58\uFF0C\u4E0D\u80FD\u65B0\u589E\u767B\u8A18");
+        const realName = cleanText(body.real_name, 80);
+        if (!realName) throw bad("\u8ACB\u586B\u5831\u540D\u59D3\u540D\uFF08\u672C\u540D\uFF09");
+        const phone = normalizePhone(body.phone);
+        if (!validTaiwanMobile(phone)) throw bad("\u624B\u6A5F\u865F\u78BC\u683C\u5F0F\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u586B 09 \u958B\u982D 10 \u78BC");
+        const people = toInt(body.people, 1);
+        if (people < 1 || people > 20) throw bad("\u53C3\u52A0\u4EBA\u6578\u9700\u4ECB\u65BC 1 \u5230 20");
+        for (const [statusKey, expiryKey, label] of [["passport_status", "passport_expiry", "\u8B77\u7167"], ["taiwan_permit_status", "taiwan_permit_expiry", "\u53F0\u80DE\u8B49"]]) {
+          if (!DOC_STATUSES.includes(cleanText(body[statusKey], 80))) throw bad(label + "\u72C0\u614B\u4E0D\u6B63\u78BA");
+          cleanDateField(body[expiryKey], label + "\u6548\u671F");
+        }
+        const passportNumber = cleanDocNumber(body.passport_number, "\u8B77\u7167");
+        const permitNumber = cleanDocNumber(body.taiwan_permit_number, "\u53F0\u80DE\u8B49");
+        const companionsInput = validateCompanions(body.companions_detail, people, { allowNumbers: true });
+        const compAssessed = assessCompanions(companionsInput, tour.departure_date);
+        const companionsStored = companionsForStorage(compAssessed.companions);
+        const passport = assessPassport(body.passport_status, body.passport_expiry, tour.departure_date, "\u8B77\u7167");
+        const permit = assessPassport(body.taiwan_permit_status, body.taiwan_permit_expiry, tour.departure_date, "\u53F0\u80DE\u8B49");
+        const dietaryField = await db.one("SELECT * FROM form_fields WHERE field_key='dietary'");
+        const dietaryOptions = dietaryField ? parseJson(dietaryField.options_json, []) : [];
+        const dietary = (Array.isArray(body.dietary) ? body.dietary : body.dietary ? [body.dietary] : []).map((x) => cleanText(x, 80)).filter(Boolean);
+        if (dietaryOptions.length && dietary.some((x) => !dietaryOptions.map(String).includes(x))) throw bad("\u98F2\u98DF\u7981\u5FCC\u9078\u9805\u4E0D\u6B63\u78BA");
+        const depositStatus = body.deposit_status === void 0 ? "unpaid" : body.deposit_status;
+        if (!["unpaid", "paid", "refunded"].includes(depositStatus)) throw bad("\u8A02\u91D1\u72C0\u614B\u4E0D\u6B63\u78BA");
+        const room = validateRoom(body);
+        if (room.room_type === "double" && normName(room.roommate_name) === normName(realName)) throw bad("\u540C\u623F\u5BA2\u4EBA\u4E0D\u80FD\u586B\u81EA\u5DF1\uFF0C\u8ACB\u586B\u5C0D\u65B9\u59D3\u540D");
+        const pickupNeed = parsePickupNeed(body);
+        let pickup = null;
+        if (pickupNeed.specified) {
+          pickup = {
+            need: pickupNeed,
+            outPeople: toInt(body.pickup_out_people, people),
+            outLuggage: toInt(body.pickup_out_luggage, 0),
+            backPeople: toInt(body.pickup_back_people, people),
+            backLuggage: toInt(body.pickup_back_luggage, 0),
+            special: JSON.stringify(Array.isArray(body.pickup_special) ? body.pickup_special.map((x) => cleanText(x, 80)).filter(Boolean) : []),
+            note: cleanText(body.pickup_note, 500)
+          };
+          for (const [pp, ll] of [[pickup.outPeople, pickup.outLuggage], [pickup.backPeople, pickup.backLuggage]]) {
+            if (pp < 1 || pp > 30) throw bad("\u642D\u8ECA\u4EBA\u6578\u4E0D\u6B63\u78BA");
+            if (ll < 0 || ll > 50) throw bad("\u884C\u674E\u4EF6\u6578\u4E0D\u6B63\u78BA");
+          }
+        }
+        const dup = await db.one("SELECT r.id,r.real_name FROM registrations r WHERE r.tour_id=? AND r.phone=?", tourId, phone);
+        if (dup && !body.force)
+          throw new HttpError(409, `\u6B64\u5718\u5DF2\u6709\u76F8\u540C\u624B\u6A5F\u7684\u767B\u8A18\uFF08${dup.real_name}\uFF09\uFF0C\u662F\u5426\u91CD\u8907\u767B\u8A18\uFF1F\u78BA\u5B9A\u662F\u53E6\u4E00\u7D44\u5BA2\u4EBA\u8ACB\u52FE\u9078\u5F37\u5236\u65B0\u589E`, "duplicate_manual");
+        const cust = await db.run(
+          `INSERT INTO customers(line_user_id,display_name,picture_url,follow_status,last_seen_at,created_at,updated_at)
+          VALUES(?,'\u624B\u52D5\u767B\u8A18',NULL,'unknown',?,?,?)`,
+          "manual:" + crypto.randomUUID(),
+          nowIso(),
+          nowIso(),
+          nowIso()
+        );
+        const reg = await db.run(
+          `INSERT INTO registrations(tour_id,customer_id,real_name,phone,people,companions,companions_json,
+          passport_status,passport_expiry,passport_number,taiwan_permit_status,taiwan_permit_expiry,taiwan_permit_number,
+          dietary_json,note,custom_answers_json,deposit_status,room_type,roommate_name,pickup_needed,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          tourId,
+          cust.lastRowId,
+          realName,
+          phone,
+          people,
+          companionsSummary(companionsStored),
+          JSON.stringify(companionsStored),
+          passport.status,
+          cleanText(body.passport_expiry, 20) || null,
+          passportNumber || null,
+          permit.status,
+          cleanText(body.taiwan_permit_expiry, 20) || null,
+          permitNumber || null,
+          JSON.stringify(dietary),
+          cleanText(body.note, 1e3),
+          "{}",
+          depositStatus,
+          room.room_type,
+          room.roommate_name,
+          pickup ? pickup.need.needed : null,
+          nowIso(),
+          nowIso()
+        );
+        if (pickup) {
+          await db.batch(pickupSyncStatements({
+            registrationId: reg.lastRowId,
+            tourId,
+            customerId: cust.lastRowId,
+            people,
+            need: pickup.need,
+            existingRows: [],
+            legDetails: {
+              out: { people: pickup.outPeople, luggage: pickup.outLuggage, special: pickup.special, note: pickup.note },
+              back: { people: pickup.backPeople, luggage: pickup.backLuggage, special: pickup.special, note: pickup.note }
+            }
+          }));
+        }
+        await auditSafe(
+          db,
+          "admin",
+          admin.id,
+          "manual_register",
+          "registration",
+          reg.lastRowId,
+          {
+            tourId,
+            people,
+            companions: companionsStored.length,
+            pickup: !!pickup,
+            passportNumberSet: !!passportNumber,
+            permitNumberSet: !!permitNumber
+          }
+        );
+        return securityHeaders(json({
+          ok: true,
+          id: reg.lastRowId,
+          customerId: cust.lastRowId,
+          passportWarnings: [passport.warning, permit.warning, ...compAssessed.warnings].filter(Boolean)
+        }, 201));
+      }
+      async function sendRecipients(kind, tourIds) {
+        const devFilter = env.ENVIRONMENT === "production" ? " AND line_user_id NOT LIKE 'dev:%'" : "";
+        if (kind === "announcement") {
+          const recipients2 = await db.all(`SELECT id,line_user_id,display_name FROM customers WHERE follow_status!='blocked' AND line_user_id NOT LIKE 'manual:%'${devFilter} ORDER BY id`);
+          const blocked2 = await db.one(`SELECT COUNT(*) AS n FROM customers WHERE follow_status='blocked' AND line_user_id NOT LIKE 'manual:%'${devFilter}`);
+          const manual2 = await db.one("SELECT COUNT(*) AS n FROM customers WHERE line_user_id LIKE 'manual:%'");
+          return { recipients: recipients2, blockedExcluded: blocked2?.n || 0, manualExcluded: manual2?.n || 0 };
+        }
+        if (!tourIds.length) throw bad("\u5718\u8CBB\uFF0F\u5718\u5225\u901A\u77E5\u8ACB\u81F3\u5C11\u52FE\u9078\u4E00\u500B\u5718");
+        const marks = tourIds.map(() => "?").join(",");
+        const devFilterC = env.ENVIRONMENT === "production" ? " AND c.line_user_id NOT LIKE 'dev:%'" : "";
+        const recipients = await db.all(`SELECT DISTINCT c.id,c.line_user_id,c.display_name FROM registrations r
+          JOIN customers c ON c.id=r.customer_id WHERE r.tour_id IN (${marks}) AND c.follow_status!='blocked' AND c.line_user_id NOT LIKE 'manual:%'${devFilterC}`, ...tourIds);
+        const blocked = await db.one(`SELECT COUNT(DISTINCT c.id) AS n FROM registrations r
+          JOIN customers c ON c.id=r.customer_id WHERE r.tour_id IN (${marks}) AND c.follow_status='blocked' AND c.line_user_id NOT LIKE 'manual:%'${devFilterC}`, ...tourIds);
+        const manual = await db.one(`SELECT COUNT(DISTINCT c.id) AS n FROM registrations r
+          JOIN customers c ON c.id=r.customer_id WHERE r.tour_id IN (${marks}) AND c.line_user_id LIKE 'manual:%'`, ...tourIds);
+        return { recipients, blockedExcluded: blocked?.n || 0, manualExcluded: manual?.n || 0 };
+      }
+      const PRICE_PATTERN = /(團費|價格|費用|售價|NT\$|新台幣|\$\s?\d|\d{1,3}(,\d{3})+|\d[\d,]*\s*(元|塊|萬)|[一二三四五六七八九十百千萬億兩]+\s*(元|塊|萬))/;
+      async function campaignResult(campaignId) {
+        const counts = await db.all("SELECT status,COUNT(*) AS n FROM deliveries WHERE campaign_id=? GROUP BY status", campaignId);
+        const by = Object.fromEntries(counts.map((c) => [c.status, c.n]));
+        return { ok: true, campaignId, sent: by.sent || 0, failed: by.failed || 0, blocked: by.blocked || 0, idempotent: true };
+      }
+      if (method === "POST" && (path === "/api/admin/send/preview" || path === "/api/admin/send")) {
+        if (!["announcement", "tour_notice"].includes(body.kind)) throw bad("\u767C\u9001\u7A2E\u985E\u4E0D\u6B63\u78BA");
+        const kind = body.kind;
+        const tourIds = [...new Set((body.tour_ids || []).map(Number).filter(Boolean))];
+        const title = cleanText(body.title, 120);
+        const text = cleanText(body.body, 4500);
+        if (!text) throw bad("\u8ACB\u586B\u8A0A\u606F\u5167\u5BB9");
+        const warnings = [];
+        if (kind === "announcement" && PRICE_PATTERN.test(title + text)) warnings.push("\u65B0\u5718\u9810\u544A\u7591\u4F3C\u5305\u542B\u50F9\u683C\uFF0C\u8ACB\u79FB\u9664\u5718\u8CBB\u8CC7\u8A0A\uFF1B\u5718\u8CBB\u53EA\u79C1\u8A0A\u5DF2\u767B\u8A18\u8005\u3002");
+        const { recipients, blockedExcluded, manualExcluded } = await sendRecipients(kind, tourIds);
+        const usage = await usageInfo(db, env);
+        if (path.endsWith("/preview")) {
+          return securityHeaders(json({
+            recipientCount: recipients.length,
+            blockedExcluded,
+            manualExcluded,
+            warnings,
+            lineRemainingEstimate: usage.lineRemainingEstimate,
+            enoughQuotaEstimate: recipients.length <= usage.lineRemainingEstimate
+          }));
+        }
+        const idempotencyKey = cleanText(body.idempotency_key, 200) || null;
+        if (idempotencyKey) {
+          const existing = await db.one("SELECT id FROM campaigns WHERE idempotency_key=?", idempotencyKey);
+          if (existing) return securityHeaders(json(await campaignResult(existing.id)));
+        }
+        if (warnings.length && !body.confirm_price_warning) throw bad(warnings[0]);
+        if (recipients.length > usage.lineRemainingEstimate && !body.confirm_over_quota) {
+          const err = new HttpError(
+            409,
+            `\u6536\u4EF6\u4EBA ${recipients.length} \u4EBA\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u9810\u4F30\u5269\u9918 ${usage.lineRemainingEstimate} \u5247\uFF0C\u9001\u51FA\u53EF\u80FD\u7522\u751F\u8CBB\u7528\uFF1B\u78BA\u8A8D\u8981\u9001\u8ACB\u52FE\u9078\u8D85\u984D\u78BA\u8A8D`,
+            "over_quota"
+          );
+          err.data = { recipientCount: recipients.length, lineRemainingEstimate: usage.lineRemainingEstimate, blockedExcluded, manualExcluded };
+          throw err;
+        }
+        if (!env.LINE_CHANNEL_ACCESS_TOKEN) throw new HttpError(503, "Messaging API token \u5C1A\u672A\u8A2D\u5B9A\uFF0C\u8A0A\u606F\u672A\u9001\u51FA", "line_token_missing");
+        const fullText = title ? `${title}
+
+${text}` : text;
+        let camp;
+        try {
+          camp = await db.run(`INSERT INTO campaigns(kind,title,body,tour_ids_json,recipient_count,status,created_by,created_at,idempotency_key)
+            VALUES(?,?,?,?,?,'sending',?,?,?)`, kind, title, fullText, JSON.stringify(tourIds), recipients.length, admin.id, nowIso(), idempotencyKey);
+        } catch (err) {
+          if (idempotencyKey && /UNIQUE|unique/i.test(String(err.message || err))) {
+            const existing = await db.one("SELECT id FROM campaigns WHERE idempotency_key=?", idempotencyKey);
+            if (existing) return securityHeaders(json(await campaignResult(existing.id)));
+          }
+          throw err;
+        }
+        let sent = 0, failed = 0, blocked = 0;
+        for (const c of recipients) {
+          try {
+            await pushLineMessage(
+              env,
+              c.line_user_id,
+              fullText,
+              await retryKeyUuid(`send:${idempotencyKey || camp.lastRowId}:${c.id}`)
+            );
+            sent++;
+            await db.run(
+              `INSERT INTO deliveries(campaign_id,customer_id,line_user_id,status,created_at,sent_at) VALUES(?,?,?,'sent',?,?)`,
+              camp.lastRowId,
+              c.id,
+              c.line_user_id,
+              nowIso(),
+              nowIso()
+            );
+          } catch (err) {
+            const isBlocked = err.code === "line_blocked";
+            if (isBlocked) blocked++;
+            else failed++;
+            await db.run(
+              `INSERT INTO deliveries(campaign_id,customer_id,line_user_id,status,error,created_at) VALUES(?,?,?,?,?,?)`,
+              camp.lastRowId,
+              c.id,
+              c.line_user_id,
+              isBlocked ? "blocked" : "failed",
+              String(err.message).slice(0, 500),
+              nowIso()
+            );
+            if (isBlocked) await db.run("UPDATE customers SET follow_status='blocked',updated_at=? WHERE id=?", nowIso(), c.id);
+          }
+        }
+        const status = failed + blocked === 0 ? "completed" : sent ? "partial" : "failed";
+        await db.run("UPDATE campaigns SET status=? WHERE id=?", status, camp.lastRowId);
+        await auditSafe(db, "admin", admin.id, "send", "campaign", camp.lastRowId, { kind, tourIds, sent, failed, blocked });
+        return securityHeaders(json({ ok: true, campaignId: camp.lastRowId, sent, failed, blocked, blockedExcluded, manualExcluded }));
+      }
+      if (method === "POST" && path === "/api/admin/driver-templates" || method === "PUT" && /^\/api\/admin\/driver-templates\/\d+$/.test(path)) {
+        const id = method === "PUT" ? Number(path.split("/").pop()) : null;
+        const existing = id ? await db.one("SELECT * FROM driver_templates WHERE id=?", id) : null;
+        if (id && !existing) throw notFound("\u627E\u4E0D\u5230\u53F8\u6A5F\u7BC4\u672C");
+        if (body.active !== void 0 && Object.keys(body).length === 1) {
+          await db.run("UPDATE driver_templates SET active=?,updated_at=? WHERE id=?", body.active ? 1 : 0, nowIso(), id);
+          await auditSafe(db, "admin", admin.id, body.active ? "activate" : "deactivate", "driver_template", id, {});
+          return securityHeaders(json({ ok: true }));
+        }
+        const name = cleanText(body.name, 80), phone = cleanText(body.phone, 40), vehicleType = cleanText(body.vehicle_type, 80), plate = cleanText(body.plate, 30).toUpperCase();
+        const tplSeats = body.seats === null || body.seats === "" || body.seats === void 0 ? null : toInt(body.seats);
+        if (tplSeats !== null && (tplSeats < 1 || tplSeats > 100)) throw bad("\u5EA7\u4F4D\u6578\u4E0D\u6B63\u78BA");
+        if (!name || !phone || !vehicleType || !plate) throw bad("\u53F8\u6A5F\u59D3\u540D\u3001\u96FB\u8A71\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u90FD\u8981\u586B");
+        const dup = await db.one("SELECT * FROM driver_templates WHERE (phone=? OR plate=?) AND id IS NOT ?", phone, plate, id);
+        if (dup && !body.force) throw new HttpError(409, `\u96FB\u8A71\u6216\u8ECA\u724C\u8207\u300C${dup.name}\u300D\u7BC4\u672C\u91CD\u8907\uFF0C\u8ACB\u78BA\u8A8D\u662F\u5426\u540C\u4E00\u4F4D\u53F8\u6A5F`, "duplicate_template");
+        if (id) {
+          await db.run(
+            `UPDATE driver_templates SET name=?,phone=?,vehicle_type=?,plate=?,seats=?,note=?,updated_at=? WHERE id=?`,
+            name,
+            phone,
+            vehicleType,
+            plate,
+            tplSeats,
+            cleanText(body.note, 500),
+            nowIso(),
+            id
+          );
+          await auditSafe(db, "admin", admin.id, "update", "driver_template", id, { name, plate });
+          return securityHeaders(json({ ok: true, id }));
+        }
+        const r = await db.run(`INSERT INTO driver_templates(name,phone,vehicle_type,plate,seats,note,active,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,1,?,?)`, name, phone, vehicleType, plate, tplSeats, cleanText(body.note, 500), nowIso(), nowIso());
+        await auditSafe(db, "admin", admin.id, "create", "driver_template", r.lastRowId, { name, plate });
+        return securityHeaders(json({ ok: true, id: r.lastRowId }, 201));
+      }
+      if (method === "POST" && path === "/api/admin/vehicles") {
+        const tourId = toInt(body.tour_id);
+        const leg = body.leg;
+        if (!tourId || !["out", "back"].includes(leg)) throw bad("\u5718\u5225\u6216\u6BB5\u5225\u4E0D\u6B63\u78BA");
+        const tour = await db.one("SELECT * FROM tours WHERE id=?", tourId);
+        if (!tour) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
+        assertTourPickupOpen(tour);
+        const vehicleNo = cleanText(body.vehicle_no, 40), vehicleType = cleanText(body.vehicle_type, 80), plate = cleanText(body.plate, 30).toUpperCase();
+        const driverName = cleanText(body.driver_name, 80), driverPhone = cleanText(body.driver_phone, 40);
+        if (!vehicleNo || !vehicleType || !plate || !driverName || !driverPhone) throw bad("\u7B2C\u5E7E\u8ECA\u3001\u8ECA\u578B\u3001\u8ECA\u724C\u3001\u53F8\u6A5F\u59D3\u540D\u3001\u53F8\u6A5F\u96FB\u8A71\u90FD\u8981\u586B");
+        const vehSeats = body.seats === null || body.seats === "" || body.seats === void 0 ? null : toInt(body.seats);
+        if (vehSeats !== null && (vehSeats < 1 || vehSeats > 100)) throw bad("\u5EA7\u4F4D\u6578\u4E0D\u6B63\u78BA");
+        const templateId = toInt(body.template_id);
+        if (templateId && !await db.one("SELECT id FROM driver_templates WHERE id=?", templateId)) throw bad("\u5E38\u7528\u53F8\u6A5F\u7BC4\u672C\u4E0D\u5B58\u5728");
+        const dupPlate = await db.one("SELECT id,vehicle_no FROM vehicles WHERE tour_id=? AND leg=? AND UPPER(plate)=?", tourId, leg, plate);
+        if (dupPlate && !body.force)
+          throw new HttpError(409, `\u6B64\u5718\u9019\u4E00\u6BB5\u5DF2\u6709\u8ECA\u724C ${plate}\uFF08${dupPlate.vehicle_no}\uFF09\uFF0C\u662F\u5426\u91CD\u8907\u5EFA\u7ACB\uFF1F\u78BA\u8A8D\u662F\u53E6\u4E00\u53F0\u8ECA\u8ACB\u52FE\u9078\u5F37\u5236\u5EFA\u7ACB`, "duplicate_plate");
+        const r = await db.run(`INSERT INTO vehicles(tour_id,leg,vehicle_no,vehicle_type,plate,driver_name,driver_phone,seats,template_id,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)`, tourId, leg, vehicleNo, vehicleType, plate, driverName, driverPhone, vehSeats, templateId, nowIso(), nowIso());
+        await auditSafe(db, "admin", admin.id, "create", "vehicle", r.lastRowId, { tourId, leg, vehicleNo, plate });
+        return securityHeaders(json({ ok: true, id: r.lastRowId }, 201));
+      }
+      const vehicleMatch = path.match(/^\/api\/admin\/vehicles\/(\d+)$/);
+      if (method === "PUT" && vehicleMatch) {
+        const id = Number(vehicleMatch[1]);
+        const v = await db.one("SELECT * FROM vehicles WHERE id=?", id);
+        if (!v) throw notFound("\u627E\u4E0D\u5230\u8ECA\u8F1B");
+        const next = {
+          vehicle_no: cleanText(body.vehicle_no, 40) || v.vehicle_no,
+          vehicle_type: cleanText(body.vehicle_type, 80) || v.vehicle_type,
+          plate: cleanText(body.plate, 30).toUpperCase() || v.plate,
+          driver_name: cleanText(body.driver_name, 80) || v.driver_name,
+          driver_phone: cleanText(body.driver_phone, 40) || v.driver_phone,
+          seats: body.seats === void 0 ? v.seats : body.seats === null || body.seats === "" ? null : toInt(body.seats)
+        };
+        if (next.seats !== null && (next.seats < 1 || next.seats > 100)) throw bad("\u5EA7\u4F4D\u6578\u4E0D\u6B63\u78BA");
+        if (next.plate !== v.plate && !body.force) {
+          const dupPlate = await db.one("SELECT id,vehicle_no FROM vehicles WHERE tour_id=? AND leg=? AND UPPER(plate)=? AND id<>?", v.tour_id, v.leg, next.plate, id);
+          if (dupPlate) throw new HttpError(409, `\u6B64\u5718\u9019\u4E00\u6BB5\u5DF2\u6709\u8ECA\u724C ${next.plate}\uFF08${dupPlate.vehicle_no}\uFF09\uFF0C\u78BA\u8A8D\u8981\u6539\u6210\u76F8\u540C\u8ECA\u724C\u8ACB\u52FE\u9078\u5F37\u5236`, "duplicate_plate");
+        }
+        if (next.seats !== null && !body.force) {
+          const row = await db.one(`SELECT COALESCE(SUM(people),0) AS people FROM pickup_requests
+            WHERE vehicle_id=? AND status='assigned'`, id);
+          if (row.people > next.seats)
+            throw new HttpError(409, `\u5DF2\u6392 ${row.people} \u4EBA\uFF0C\u5EA7\u4F4D\u8ABF\u5C0F\u5230 ${next.seats} \u4F4D\u6703\u8D85\u8F09\uFF1B\u8ACB\u5148\u6539\u6392\u5BA2\u4EBA\uFF0C\u6216\u52FE\u9078\u5F37\u5236\u5132\u5B58`, "seats_below_assigned");
+        }
+        const vehicleChanged = ["vehicle_no", "vehicle_type", "plate", "driver_name", "driver_phone"].some((k) => next[k] !== v[k]);
+        await db.run(
+          `UPDATE vehicles SET vehicle_no=?,vehicle_type=?,plate=?,driver_name=?,driver_phone=?,seats=?,updated_at=? WHERE id=?`,
+          next.vehicle_no,
+          next.vehicle_type,
+          next.plate,
+          next.driver_name,
+          next.driver_phone,
+          next.seats,
+          nowIso(),
+          id
+        );
+        if (vehicleChanged) await db.run("UPDATE pickup_requests SET notified_at=NULL,acknowledged_at=NULL,updated_at=? WHERE vehicle_id=? AND status='assigned'", nowIso(), id);
+        await auditSafe(db, "admin", admin.id, "update", "vehicle", id, {});
+        return securityHeaders(json({ ok: true }));
+      }
+      if (method === "DELETE" && vehicleMatch) {
+        const id = Number(vehicleMatch[1]);
+        const v = await db.one("SELECT * FROM vehicles WHERE id=?", id);
+        if (!v) throw notFound("\u627E\u4E0D\u5230\u8ECA\u8F1B");
+        const assigned = await db.all("SELECT id FROM pickup_requests WHERE vehicle_id=?", id);
+        await db.batch([
+          { sql: "UPDATE pickup_requests SET status='pending',vehicle_id=NULL,pickup_time=NULL,notified_at=NULL,acknowledged_at=NULL,updated_at=? WHERE vehicle_id=?", params: [nowIso(), id] },
+          { sql: "DELETE FROM vehicles WHERE id=?", params: [id] }
+        ]);
+        await auditSafe(db, "admin", admin.id, "delete", "vehicle", id, { tourId: v.tour_id, leg: v.leg, vehicleNo: v.vehicle_no, unassigned: assigned.length });
+        return securityHeaders(json({ ok: true, unassigned: assigned.length }));
+      }
+      const assignMatch = path.match(/^\/api\/admin\/pickups\/(\d+)\/assign$/);
+      if (method === "PUT" && assignMatch) {
+        const id = Number(assignMatch[1]);
+        const p = await db.one("SELECT * FROM pickup_requests WHERE id=?", id);
+        if (!p) throw notFound("\u627E\u4E0D\u5230\u63A5\u9001\u8CC7\u6599");
+        assertTourPickupOpen(await db.one("SELECT * FROM tours WHERE id=?", p.tour_id));
+        if (p.need_type === "none") throw bad("\u5BA2\u4EBA\u5DF2\u767B\u8A18\u4E0D\u9700\u63A5\u9001");
+        if (!(p.address || "").trim()) throw bad("\u5BA2\u4EBA\u9700\u8981\u63A5\u9001\u4F46\u5730\u5740\u5F85\u88DC\uFF0C\u8ACB\u5148\u88DC\u63A5\u9001\u5730\u5740\u518D\u6392\u8ECA");
+        const vehicleId = toInt(body.vehicle_id);
+        const pickupTime = cleanText(body.pickup_time, 10) || null;
+        if (!vehicleId) {
+          await db.run("UPDATE pickup_requests SET status='pending',vehicle_id=NULL,pickup_time=NULL,notified_at=NULL,acknowledged_at=NULL,updated_at=? WHERE id=?", nowIso(), id);
+          await auditSafe(db, "admin", admin.id, "unassign", "pickup_request", id, {});
+          return securityHeaders(json({ ok: true }));
+        }
+        const vehicle = await db.one("SELECT * FROM vehicles WHERE id=?", vehicleId);
+        if (!vehicle || vehicle.tour_id !== p.tour_id || vehicle.leg !== p.leg) throw bad("\u8ECA\u8F1B\u8207\u5BA2\u4EBA\u5718\u5225/\u6BB5\u5225\u4E0D\u7B26\uFF0C\u6BCF\u5718\u6BCF\u6BB5\u5FC5\u9808\u5206\u958B\u6392\u8ECA");
+        if (!pickupTime || !/^([01]\d|2[0-3]):[0-5]\d$/.test(pickupTime)) throw bad("\u63A5\u9001\u6642\u9593\u4E0D\u6B63\u78BA\uFF0C\u8ACB\u586B 00:00 \u5230 23:59");
+        let warning = null;
+        if (vehicle.seats) {
+          const row = await db.one(`SELECT COALESCE(SUM(people),0) AS people FROM pickup_requests
+            WHERE vehicle_id=? AND status='assigned' AND id<>?`, vehicleId, id);
+          const total = row.people + p.people;
+          if (total > vehicle.seats) {
+            warning = `\u4EBA\u6578\u8D85\u904E\u5EA7\u4F4D\uFF1A${total} \u4EBA\uFF0F${vehicle.seats} \u4F4D`;
+            if (!body.confirm_over_capacity) throw new HttpError(409, warning, "over_capacity");
+          }
+        }
+        const unchanged = p.status === "assigned" && p.vehicle_id === vehicleId && p.pickup_time === pickupTime;
+        await db.run(
+          "UPDATE pickup_requests SET status='assigned',vehicle_id=?,pickup_time=?,notified_at=?,acknowledged_at=?,updated_at=? WHERE id=?",
+          vehicleId,
+          pickupTime,
+          unchanged ? p.notified_at : null,
+          unchanged ? p.acknowledged_at || null : null,
+          nowIso(),
+          id
+        );
+        await auditSafe(db, "admin", admin.id, "assign", "pickup_request", id, { vehicleId, pickupTime, warning });
+        return securityHeaders(json({ ok: true, warning }));
+      }
+      if (method === "POST" && (path === "/api/admin/pickup/notify/preview" || path === "/api/admin/pickup/notify")) {
+        const tourId = toInt(body.tour_id);
+        const leg = body.leg;
+        if (!tourId || !["out", "back"].includes(leg)) throw bad("\u5718\u5225\u6216\u6BB5\u5225\u4E0D\u6B63\u78BA");
+        assertTourPickupOpen(await db.one("SELECT * FROM tours WHERE id=?", tourId));
+        const devFilterC = env.ENVIRONMENT === "production" ? " AND c.line_user_id NOT LIKE 'dev:%'" : "";
+        const rows = await db.all(`SELECT p.*,r.real_name,c.line_user_id,c.follow_status,t.title AS tour_title,
+          v.vehicle_no,v.vehicle_type,v.plate,v.driver_name,v.driver_phone
+          FROM pickup_requests p JOIN registrations r ON r.id=p.registration_id JOIN customers c ON c.id=p.customer_id
+          JOIN tours t ON t.id=p.tour_id JOIN vehicles v ON v.id=p.vehicle_id
+          WHERE p.tour_id=? AND p.leg=? AND p.status='assigned' AND p.notified_at IS NULL
+          AND TRIM(COALESCE(p.address,''))<>''
+          AND c.follow_status!='blocked' AND c.line_user_id NOT LIKE 'manual:%'${devFilterC} ORDER BY p.pickup_time,p.id`, tourId, leg);
+        const addressMissingRow = await db.one(`SELECT COUNT(*) AS n FROM pickup_requests p
+          WHERE p.tour_id=? AND p.leg=? AND p.status='assigned' AND p.notified_at IS NULL
+          AND TRIM(COALESCE(p.address,''))=''`, tourId, leg);
+        const addressMissingExcluded = addressMissingRow?.n || 0;
+        const blockedRow = await db.one(`SELECT COUNT(*) AS n FROM pickup_requests p
+          JOIN customers c ON c.id=p.customer_id
+          WHERE p.tour_id=? AND p.leg=? AND p.status='assigned' AND p.notified_at IS NULL
+          AND c.follow_status='blocked'${devFilterC}`, tourId, leg);
+        const blockedExcluded = blockedRow?.n || 0;
+        const manualRow = await db.one(`SELECT COUNT(*) AS n FROM pickup_requests p
+          JOIN customers c ON c.id=p.customer_id
+          WHERE p.tour_id=? AND p.leg=? AND p.status='assigned' AND p.notified_at IS NULL
+          AND c.line_user_id LIKE 'manual:%'`, tourId, leg);
+        const manualExcluded = manualRow?.n || 0;
+        const usage = await usageInfo(db, env);
+        const legLabel = leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B";
+        const makeText = (p) => `${p.tour_title}${legLabel}\u63A5\u9001\u5DF2\u6392\u597D\uFF1A${p.vehicle_no}\uFF0C${p.pickup_time}\uFF0C${p.vehicle_type}\uFF0C\u8ECA\u724C ${p.plate}\uFF0C\u53F8\u6A5F${p.driver_name} ${p.driver_phone}\u3002
+\u8ACB\u63D0\u524D 10 \u5206\u9418\u5728\u63A5\u9001\u5730\u5740\u7B49\u5019\uFF1A${p.address}
+\u8ACB\u9EDE\u4E0B\u65B9\u6309\u9215\u78BA\u8A8D\u6536\u5230\uFF0C\u8B93\u9818\u968A\u77E5\u9053\u4F60\u6709\u770B\u5230\u3002`;
+        const makeMessage = (p) => {
+          const text = makeText(p);
+          if (!env.LIFF_ID) return text;
+          const line = (t, opts = {}) => ({ type: "text", text: String(t), wrap: true, ...opts });
+          return [{ type: "flex", altText: text.slice(0, 400), contents: {
+            type: "bubble",
+            body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+              line(`${p.tour_title}\u30FB${legLabel}\u63A5\u9001\u5DF2\u6392\u597D`, { weight: "bold", size: "lg" }),
+              line(`${p.vehicle_no}\uFF0C${p.pickup_time} \u63A5\u9001`, { weight: "bold", size: "xl" }),
+              line(`\u8ECA\u578B\uFF1A${p.vehicle_type}`),
+              line(`\u8ECA\u724C\uFF1A${p.plate}`),
+              line(`\u53F8\u6A5F\uFF1A${p.driver_name} ${p.driver_phone}`),
+              line(`\u8ACB\u63D0\u524D 10 \u5206\u9418\u5728\u63A5\u9001\u5730\u5740\u7B49\u5019\uFF1A${p.address}`),
+              line("\u8ACB\u9EDE\u4E0B\u65B9\u6309\u9215\u78BA\u8A8D\u6536\u5230\uFF0C\u8B93\u9818\u968A\u77E5\u9053\u4F60\u6709\u770B\u5230\u3002", { weight: "bold", color: "#8f1d22" })
+            ] },
+            footer: { type: "box", layout: "vertical", contents: [
+              {
+                type: "button",
+                style: "primary",
+                color: "#8f1d22",
+                height: "md",
+                action: {
+                  type: "uri",
+                  label: "\u67E5\u770B\u4E26\u78BA\u8A8D\u63A5\u9001",
+                  uri: `https://liff.line.me/${env.LIFF_ID}/?page=pickup`
+                }
+              }
+            ] }
+          } }];
+        };
+        if (path.endsWith("/preview")) {
+          return securityHeaders(json({
+            recipientCount: rows.length,
+            blockedExcluded,
+            manualExcluded,
+            addressMissingExcluded,
+            lineRemainingEstimate: usage.lineRemainingEstimate,
+            enoughQuotaEstimate: rows.length <= usage.lineRemainingEstimate,
+            sample: rows[0] ? makeText(rows[0]) : null
+          }));
+        }
+        if (!rows.length) throw bad(addressMissingExcluded ? `\u6709 ${addressMissingExcluded} \u4EBA\u9700\u8981\u63A5\u9001\u4F46\u5730\u5740\u5F85\u88DC\uFF0C\u8ACB\u5148\u88DC\u63A5\u9001\u5730\u5740\u518D\u6392\u8ECA\u901A\u77E5` : blockedExcluded || manualExcluded ? `\u5F85\u901A\u77E5\u5BA2\u4EBA\u4E2D${blockedExcluded ? `\u6709 ${blockedExcluded} \u4EBA\u5DF2\u5C01\u9396\u5B98\u65B9\u5E33\u865F` : ""}${blockedExcluded && manualExcluded ? "\u3001" : ""}${manualExcluded ? `\u6709 ${manualExcluded} \u4EBA\u624B\u52D5\u767B\u8A18\u7121 LINE` : ""}\uFF0C\u7121\u6CD5\u79C1\u8A0A\uFF0C\u8ACB\u6539\u6253\u767B\u8A18\u624B\u6A5F\u901A\u77E5` : "\u76EE\u524D\u6C92\u6709\u5F85\u901A\u77E5\u7684\u5DF2\u6392\u8ECA\u5BA2\u4EBA");
+        if (rows.length > usage.lineRemainingEstimate && !body.confirm_over_quota) {
+          const err = new HttpError(
+            409,
+            `\u5F85\u901A\u77E5 ${rows.length} \u4EBA\u8D85\u904E\u672C\u6708\u514D\u8CBB\u984D\u5EA6\u9810\u4F30\u5269\u9918 ${usage.lineRemainingEstimate} \u5247\uFF0C\u9001\u51FA\u53EF\u80FD\u7522\u751F\u8CBB\u7528\uFF1B\u78BA\u8A8D\u8981\u9001\u8ACB\u52FE\u9078\u8D85\u984D\u78BA\u8A8D`,
+            "over_quota"
+          );
+          err.data = { recipientCount: rows.length, lineRemainingEstimate: usage.lineRemainingEstimate, blockedExcluded, manualExcluded, addressMissingExcluded };
+          throw err;
+        }
+        if (!env.LINE_CHANNEL_ACCESS_TOKEN) throw new HttpError(503, "Messaging API token \u5C1A\u672A\u8A2D\u5B9A\uFF0C\u63A5\u9001\u901A\u77E5\u672A\u9001\u51FA", "line_token_missing");
+        const camp = await db.run(`INSERT INTO campaigns(kind,title,body,tour_ids_json,recipient_count,status,created_by,created_at)
+          VALUES('pickup_notice',?,?,?,?, 'sending',?,?)`, `\u63A5\u9001\u901A\u77E5 ${leg}`, `\u9010\u4E00\u901A\u77E5 ${rows.length} \u4F4D\u5BA2\u4EBA`, JSON.stringify([tourId]), rows.length, admin.id, nowIso());
+        let sent = 0, failed = 0, blocked = 0, skipped = 0;
+        for (const p of rows) {
+          const claimAt = nowIso();
+          const claim = await db.run(
+            "UPDATE pickup_requests SET notified_at=?,updated_at=? WHERE id=? AND notified_at IS NULL",
+            claimAt,
+            claimAt,
+            p.id
+          );
+          if (!claim.changes) {
+            skipped++;
+            continue;
+          }
+          try {
+            await pushLineMessage(
+              env,
+              p.line_user_id,
+              makeMessage(p),
+              await retryKeyUuid(`pickup:${p.id}:${p.vehicle_id}:${p.pickup_time}:${p.address}`)
+            );
+            sent++;
+            await db.run(
+              `INSERT INTO deliveries(campaign_id,customer_id,line_user_id,status,created_at,sent_at) VALUES(?,?,?,'sent',?,?)`,
+              camp.lastRowId,
+              p.customer_id,
+              p.line_user_id,
+              nowIso(),
+              nowIso()
+            );
+          } catch (err) {
+            const isBlocked = err.code === "line_blocked";
+            if (isBlocked) blocked++;
+            else failed++;
+            await db.run(
+              "UPDATE pickup_requests SET notified_at=NULL,updated_at=? WHERE id=? AND notified_at=?",
+              nowIso(),
+              p.id,
+              claimAt
+            );
+            await db.run(
+              `INSERT INTO deliveries(campaign_id,customer_id,line_user_id,status,error,created_at) VALUES(?,?,?,?,?,?)`,
+              camp.lastRowId,
+              p.customer_id,
+              p.line_user_id,
+              isBlocked ? "blocked" : "failed",
+              String(err.message).slice(0, 500),
+              nowIso()
+            );
+            if (isBlocked) await db.run("UPDATE customers SET follow_status='blocked',updated_at=? WHERE id=?", nowIso(), p.customer_id);
+          }
+        }
+        await db.run("UPDATE campaigns SET status=? WHERE id=?", failed + blocked === 0 ? "completed" : sent ? "partial" : "failed", camp.lastRowId);
+        await auditSafe(db, "admin", admin.id, "pickup_notify", "campaign", camp.lastRowId, { tourId, leg, sent, failed, blocked, skipped });
+        return securityHeaders(json({ ok: true, sent, failed, blocked, skipped, blockedExcluded, manualExcluded, addressMissingExcluded }));
+      }
+      if (method === "POST" && path === "/api/admin/form-fields") {
+        const key = cleanText(body.field_key, 60).toLowerCase();
+        if (!/^[a-z][a-z0-9_]{1,59}$/.test(key)) throw bad("\u6B04\u4F4D\u4EE3\u865F\u9700\u82F1\u6587\u5C0F\u5BEB\u958B\u982D\uFF0C\u53EF\u542B\u6578\u5B57\u8207\u5E95\u7DDA");
+        if (["line_user_id", "csrf", "_csrf", "id_token", "idtoken"].includes(key)) throw bad("\u6B64\u6B04\u4F4D\u4EE3\u865F\u70BA\u7CFB\u7D71\u4FDD\u7559\uFF0C\u4E0D\u53EF\u4F7F\u7528");
+        const label = cleanText(body.label, 100);
+        if (!label) throw bad("\u8ACB\u586B\u6B04\u4F4D\u986F\u793A\u540D\u7A31");
+        const type = ["text", "textarea", "select", "multiselect", "number", "date"].includes(body.type) ? body.type : "text";
+        const fieldOptions = (Array.isArray(body.options) ? body.options : []).map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 50);
+        if ((type === "select" || type === "multiselect") && !fieldOptions.length) throw bad("\u55AE\u9078\uFF0F\u8907\u9078\u6B04\u4F4D\u8ACB\u586B\u9078\u9805");
+        const max = await db.one("SELECT COALESCE(MAX(sort_order),0) AS n FROM form_fields");
+        try {
+          const r = await db.run(`INSERT INTO form_fields(field_key,label,type,required,visible,sort_order,options_json,is_core,created_at,updated_at)
+            VALUES(?,?,?,?,1,?,?,0,?,?)`, key, label, type, body.required ? 1 : 0, max.n + 10, JSON.stringify(fieldOptions), nowIso(), nowIso());
+          await auditSafe(db, "admin", admin.id, "create", "form_field", r.lastRowId, { key, label });
+          return securityHeaders(json({ ok: true, id: r.lastRowId }, 201));
+        } catch (err) {
+          if (String(err.message).includes("UNIQUE")) throw bad("\u6B04\u4F4D\u4EE3\u865F\u5DF2\u5B58\u5728");
+          throw err;
+        }
+      }
+      const fieldMatch = path.match(/^\/api\/admin\/form-fields\/(\d+)$/);
+      if (fieldMatch && (method === "PUT" || method === "DELETE")) {
+        const id = Number(fieldMatch[1]);
+        const f = await db.one("SELECT * FROM form_fields WHERE id=?", id);
+        if (!f) throw notFound("\u627E\u4E0D\u5230\u6B04\u4F4D");
+        const isSystem = SYSTEM_FIELD_KEYS.has(f.field_key);
+        if (method === "DELETE") {
+          if (f.is_core || isSystem) throw forbidden("\u6838\u5FC3\uFF0F\u7CFB\u7D71\u6B04\u4F4D\u4E0D\u53EF\u522A\u9664\u6216\u96B1\u85CF");
+          await db.run("UPDATE form_fields SET visible=0,updated_at=? WHERE id=?", nowIso(), id);
+          await auditSafe(db, "admin", admin.id, "hide", "form_field", id, { key: f.field_key });
+          return securityHeaders(json({ ok: true, note: "\u5DF2\u96B1\u85CF\uFF0C\u820A\u8CC7\u6599\u4FDD\u7559" }));
+        }
+        const visible = body.visible === void 0 ? f.visible : body.visible ? 1 : 0;
+        if ((f.is_core || isSystem) && !visible) throw forbidden("\u6838\u5FC3\uFF0F\u7CFB\u7D71\u6B04\u4F4D\u4E0D\u53EF\u96B1\u85CF");
+        if (isSystem) {
+          if (body.type !== void 0 && body.type !== f.type) throw bad("\u7CFB\u7D71\u6B04\u4F4D\u4E0D\u53EF\u6539\u985E\u578B");
+          if (body.required !== void 0 && (body.required ? 1 : 0) !== f.required && !OPTIONAL_DOC_FIELD_KEYS.has(f.field_key)) throw bad("\u7CFB\u7D71\u6B04\u4F4D\u4E0D\u53EF\u6539\u5FC5\u586B\u8A2D\u5B9A");
+          if (Array.isArray(body.options)) {
+            const next = body.options.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 50);
+            if (JSON.stringify(next) !== JSON.stringify(parseJson(f.options_json, [])))
+              throw bad("\u7CFB\u7D71\u6B04\u4F4D\u9078\u9805\u4E0D\u53EF\u4FEE\u6539\uFF08\u8B49\u4EF6\u72C0\u614B\u9078\u9805\u7531\u7CFB\u7D71\u5224\u65B7\u4F7F\u7528\uFF09");
+          }
+        }
+        let optionsJson = f.options_json;
+        if (Array.isArray(body.options)) {
+          const next = body.options.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 50);
+          if ((f.type === "select" || f.type === "multiselect") && !next.length)
+            throw bad("\u55AE\u9078\uFF0F\u8907\u9078\u6B04\u4F4D\u9078\u9805\u4E0D\u53EF\u6E05\u7A7A\uFF0C\u8ACB\u81F3\u5C11\u7559\u4E00\u500B\u9078\u9805");
+          optionsJson = JSON.stringify(next);
+        }
+        await db.run(
+          `UPDATE form_fields SET label=?,required=?,visible=?,sort_order=?,options_json=?,updated_at=? WHERE id=?`,
+          cleanText(body.label, 100) || f.label,
+          OPTIONAL_DOC_FIELD_KEYS.has(f.field_key) ? 0 : body.required === void 0 ? f.required : body.required ? 1 : 0,
+          visible,
+          toInt(body.sort_order, f.sort_order),
+          optionsJson,
+          nowIso(),
+          id
+        );
+        await auditSafe(db, "admin", admin.id, "update", "form_field", id, { key: f.field_key });
+        return securityHeaders(json({ ok: true }));
+      }
+      if (method === "POST" && path === "/api/admin/form-versions") {
+        const fields = await db.all("SELECT * FROM form_fields ORDER BY sort_order,id");
+        const max = await db.one("SELECT COALESCE(MAX(version_no),0) AS n FROM form_versions");
+        const r = await db.run(
+          "INSERT INTO form_versions(version_no,snapshot_json,note,created_by,created_at) VALUES(?,?,?,?,?)",
+          max.n + 1,
+          JSON.stringify(fields),
+          cleanText(body.note, 200),
+          admin.id,
+          nowIso()
+        );
+        await auditSafe(db, "admin", admin.id, "snapshot", "form_version", r.lastRowId, { version: max.n + 1 });
+        return securityHeaders(json({ ok: true, id: r.lastRowId, version: max.n + 1 }, 201));
+      }
+      const restoreMatch = path.match(/^\/api\/admin\/form-versions\/(\d+)\/restore$/);
+      if (method === "POST" && restoreMatch) {
+        const version = await db.one("SELECT * FROM form_versions WHERE id=?", Number(restoreMatch[1]));
+        if (!version) throw notFound("\u627E\u4E0D\u5230\u8868\u55AE\u7248\u672C");
+        const fields = parseJson(version.snapshot_json, []);
+        const keys = new Set(fields.map((f) => f.field_key));
+        const current = await db.all("SELECT * FROM form_fields");
+        const currentByKey = new Map(current.map((f) => [f.field_key, f]));
+        const statements = [];
+        for (const f of current) if (!keys.has(f.field_key) && !f.is_core && !SYSTEM_FIELD_KEYS.has(f.field_key))
+          statements.push({ sql: "UPDATE form_fields SET visible=0,updated_at=? WHERE id=?", params: [nowIso(), f.id] });
+        for (const f of fields) {
+          const cur = currentByKey.get(f.field_key);
+          const isSystem = SYSTEM_FIELD_KEYS.has(f.field_key);
+          const visible = cur?.is_core || isSystem ? 1 : f.visible;
+          const type = isSystem && cur ? cur.type : f.type;
+          const required = OPTIONAL_DOC_FIELD_KEYS.has(f.field_key) ? 0 : isSystem && cur ? cur.required : f.required;
+          const optionsJson = isSystem && cur ? cur.options_json : f.options_json;
+          const isCore = cur ? cur.is_core : f.is_core;
+          statements.push({
+            sql: `INSERT INTO form_fields(field_key,label,type,required,visible,sort_order,options_json,is_core,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(field_key) DO UPDATE SET label=excluded.label,type=excluded.type,required=excluded.required,
+            visible=excluded.visible,sort_order=excluded.sort_order,options_json=excluded.options_json,
+            is_core=excluded.is_core,updated_at=excluded.updated_at`,
+            params: [f.field_key, f.label, type, required, visible, f.sort_order, optionsJson, isCore, nowIso(), nowIso()]
+          });
+        }
+        await db.batch(statements);
+        await auditSafe(db, "admin", admin.id, "restore", "form_version", version.id, { version: version.version_no });
+        return securityHeaders(json({ ok: true }));
+      }
+      if (method === "GET" && path === "/api/admin/export.json") {
+        requireOwner(admin);
+        const tables = ["tours", "customers", "registrations", "driver_templates", "vehicles", "pickup_requests", "form_fields", "form_versions", "campaigns", "deliveries", "audit_logs"];
+        const data = { exportedAt: nowIso(), note: "\u4E0D\u542B\u5BC6\u78BC\u96DC\u6E4A\u3001session \u6216\u4EFB\u4F55 secret" };
+        for (const t of tables) data[t] = await db.all(`SELECT * FROM ${t}`);
+        await auditSafe(db, "admin", admin.id, "export_json", "backup", null, {});
+        return securityHeaders(new Response(JSON.stringify(data, null, 2), { headers: {
+          "content-type": "application/json; charset=utf-8",
+          "content-disposition": 'attachment; filename="wang-travel-export.json"'
+        } }));
+      }
+      if (method === "GET" && path === "/api/admin/export.xlsx") {
+        const idsParam = url.searchParams.get("tour_ids") || url.searchParams.get("tour_id") || "";
+        const tourIds = [...new Set(idsParam.split(",").map((x) => toInt(x.trim())).filter(Boolean))];
+        let selectedTours = null;
+        if (tourIds.length) {
+          const marks = tourIds.map(() => "?").join(",");
+          selectedTours = await db.all(`SELECT * FROM tours WHERE id IN (${marks})
+            ORDER BY departure_date IS NULL,departure_date,id`, ...tourIds);
+          if (selectedTours.length !== tourIds.length) throw notFound("\u627E\u4E0D\u5230\u5718\u5225");
+        }
+        const tour = selectedTours && selectedTours.length === 1 ? selectedTours[0] : null;
+        const where = tourIds.length ? `WHERE r.tour_id IN (${tourIds.map(() => "?").join(",")})` : "";
+        const params = tourIds;
+        const regs = await db.all(`SELECT r.*,t.title AS tour_title,t.departure_date,t.return_date,
+          c.display_name AS line_display_name,(c.line_user_id LIKE 'manual:%') AS is_manual,
+          (SELECT p.address FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_address,
+          (SELECT p.need_type FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_need_type
+          FROM registrations r
+          JOIN tours t ON t.id=r.tour_id JOIN customers c ON c.id=r.customer_id
+          ${where} ORDER BY t.departure_date IS NULL,t.departure_date,t.id,r.id`, ...params);
+        const depositZh = { unpaid: "\u5F85\u7E73\u8A02\u91D1", paid: "\u5DF2\u7E73\u8A02\u91D1", refunded: "\u5DF2\u9000\u6B3E" };
+        const travelerHeader = [
+          "\u5718\u5225",
+          "\u51FA\u767C\u65E5",
+          "\u56DE\u7A0B\u65E5",
+          "\u5831\u540D LINE \u540D\u7A31",
+          "\u5831\u540D\u672C\u540D",
+          "\u65C5\u5BA2\u59D3\u540D",
+          "\u8EAB\u5206",
+          "\u624B\u6A5F",
+          "\u8B77\u7167\u72C0\u614B",
+          "\u8B77\u7167\u6548\u671F",
+          "\u8B77\u7167\u865F\u78BC",
+          "\u53F0\u80DE\u8B49\u72C0\u614B",
+          "\u53F0\u80DE\u8B49\u6548\u671F",
+          "\u53F0\u80DE\u8B49\u865F\u78BC",
+          "\u98F2\u98DF",
+          "\u5099\u8A3B",
+          "\u8A02\u91D1\u72C0\u614B",
+          "\u4F4F\u5BBF\u9700\u6C42",
+          "\u6307\u5B9A\u540C\u623F\u5BA2\u4EBA",
+          "\u914D\u5C0D\u72C0\u614B",
+          "\u6A5F\u5834\u63A5\u9001\u9700\u6C42",
+          "\u63A5\u9001\u5730\u5740",
+          "\u4F86\u6E90",
+          "\u767B\u8A18\u6642\u9593"
+        ];
+        const travelerWidths = [18, 12, 12, 16, 14, 14, 10, 14, 14, 12, 16, 14, 12, 16, 16, 20, 12, 14, 16, 16, 16, 30, 12, 20];
+        const exportPairing = roomPairingByReg(regs);
+        const travelerTextCols = [7, 10, 13];
+        const rowsByTour = /* @__PURE__ */ new Map();
+        let travelerCount = 0;
+        for (const r of regs) {
+          if (!rowsByTour.has(r.tour_id)) rowsByTour.set(r.tour_id, []);
+          const rows = rowsByTour.get(r.tour_id);
+          const dietary = parseJson(r.dietary_json, []).join("\u3001");
+          rows.push([
+            r.tour_title,
+            r.departure_date || "",
+            r.return_date || "",
+            r.line_display_name,
+            r.real_name,
+            r.real_name,
+            "\u4E3B\u5831\u540D\u8005",
+            String(r.phone || ""),
+            assessPassport(r.passport_status, r.passport_expiry, r.departure_date, "\u8B77\u7167").label,
+            r.passport_expiry || "",
+            r.passport_number || "",
+            assessPassport(r.taiwan_permit_status, r.taiwan_permit_expiry, r.departure_date, "\u53F0\u80DE\u8B49").label,
+            r.taiwan_permit_expiry || "",
+            r.taiwan_permit_number || "",
+            dietary,
+            r.note,
+            depositZh[r.deposit_status] || r.deposit_status,
+            ROOM_LABELS[r.room_type] || ROOM_LABELS.unspecified,
+            r.roommate_name || "",
+            (exportPairing.get(r.id) || {}).label || "",
+            pickupNeedLabel(r),
+            effectivePickupNeeded(r) === 1 ? r.pickup_address || "" : "",
+            r.is_manual ? "\u624B\u52D5\u767B\u8A18" : "LINE \u767B\u8A18",
+            r.created_at
+          ]);
+          travelerCount++;
+          let comps = assessCompanions(parseCompanionsJson(r), r.departure_date).companions;
+          while (comps.length < Math.max(0, r.people - 1))
+            comps.push({
+              name: "",
+              passport_status: "",
+              passport_expiry: null,
+              passport_number: "",
+              taiwan_permit_status: "",
+              taiwan_permit_expiry: null,
+              taiwan_permit_number: ""
+            });
+          for (const c of comps) {
+            rows.push([
+              r.tour_title,
+              r.departure_date || "",
+              r.return_date || "",
+              r.line_display_name,
+              r.real_name,
+              c.name,
+              "\u540C\u884C\u8005",
+              "",
+              assessPassport(c.passport_status, c.passport_expiry, r.departure_date, "\u8B77\u7167").label,
+              c.passport_expiry || "",
+              c.passport_number || "",
+              assessPassport(c.taiwan_permit_status, c.taiwan_permit_expiry, r.departure_date, "\u53F0\u80DE\u8B49").label,
+              c.taiwan_permit_expiry || "",
+              c.taiwan_permit_number || "",
+              "",
+              "",
+              "",
+              ROOM_LABELS[r.room_type] || ROOM_LABELS.unspecified,
+              r.roommate_name || "",
+              (exportPairing.get(r.id) || {}).label || "",
+              pickupNeedLabel(r),
+              effectivePickupNeeded(r) === 1 ? r.pickup_address || "" : "",
+              r.is_manual ? "\u624B\u52D5\u767B\u8A18" : "LINE \u767B\u8A18",
+              r.created_at
+            ]);
+            travelerCount++;
+          }
+        }
+        const pickWhere = tourIds.length ? `WHERE p.tour_id IN (${tourIds.map(() => "?").join(",")})` : "";
+        const pickups = await db.all(`SELECT p.*,t.title AS tour_title,r.real_name,r.phone,
+          v.vehicle_no,v.vehicle_type,v.plate,v.driver_name,v.driver_phone
+          FROM pickup_requests p JOIN tours t ON t.id=p.tour_id
+          JOIN registrations r ON r.id=p.registration_id
+          LEFT JOIN vehicles v ON v.id=p.vehicle_id
+          ${pickWhere} ORDER BY t.departure_date IS NULL,t.departure_date,t.id,p.leg,p.pickup_time,p.id`, ...params);
+        const pickupStatusZh = { pending: "\u5F85\u6392\u8ECA", assigned: "\u5DF2\u6392\u8ECA", not_needed: "\u4E0D\u9700\u63A5\u9001" };
+        const pickupRows = [[
+          "\u5718\u5225",
+          "\u6BB5\u5225",
+          "\u5831\u540D\u672C\u540D",
+          "\u624B\u6A5F",
+          "\u63A5\u9001\u5730\u5740",
+          "\u4EBA\u6578",
+          "\u884C\u674E",
+          "\u7B2C\u5E7E\u8ECA",
+          "\u63A5\u9001\u6642\u9593",
+          "\u8ECA\u578B",
+          "\u8ECA\u724C",
+          "\u53F8\u6A5F",
+          "\u53F8\u6A5F\u96FB\u8A71",
+          "\u901A\u77E5\u72C0\u614B",
+          "\u78BA\u8A8D\u72C0\u614B"
+        ]];
+        for (const p of pickups) {
+          pickupRows.push([
+            p.tour_title,
+            p.leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B",
+            p.real_name,
+            String(p.phone || ""),
+            p.address || "",
+            p.people,
+            p.luggage,
+            p.vehicle_no || "",
+            p.pickup_time || "",
+            p.vehicle_type || "",
+            p.plate || "",
+            p.driver_name || "",
+            String(p.driver_phone || ""),
+            p.status === "not_needed" ? "\u4E0D\u9700\u63A5\u9001" : p.need_type === "need" && !(p.address || "").trim() ? "\u9700\u8981\u63A5\u9001\u30FB\u5730\u5740\u5F85\u88DC" : p.notified_at ? "\u5DF2\u901A\u77E5 " + p.notified_at : pickupStatusZh[p.status] || p.status,
+            p.acknowledged_at ? "\u5DF2\u78BA\u8A8D " + p.acknowledged_at : p.notified_at ? "\u5C1A\u672A\u78BA\u8A8D" : ""
+          ]);
+        }
+        const roomRows = [["\u5718\u5225", "\u623F\u9593\u5E8F\u865F", "\u623F\u578B", "\u65C5\u5BA21", "\u65C5\u5BA22", "\u5099\u8A3B"]];
+        {
+          const regsByTour = /* @__PURE__ */ new Map();
+          for (const r of regs) {
+            if (!regsByTour.has(r.tour_id)) regsByTour.set(r.tour_id, []);
+            regsByTour.get(r.tour_id).push(r);
+          }
+          const tourOrder = selectedTours || await db.all("SELECT * FROM tours ORDER BY departure_date IS NULL,departure_date,id");
+          for (const t of tourOrder) {
+            const tourRegs = regsByTour.get(t.id) || [];
+            const pairing = roomPairingForTour(tourRegs);
+            const byId = new Map(tourRegs.map((r) => [r.id, r]));
+            const done = /* @__PURE__ */ new Set();
+            let seq = 0;
+            const namesOf = (r) => regTravelerNames(r).join("\u3001");
+            for (const r of tourRegs) {
+              if (done.has(r.id)) continue;
+              const p = pairing.get(r.id) || { status: "unspecified" };
+              seq++;
+              if (p.status === "single") {
+                const names = regTravelerNames(r);
+                roomRows.push([t.title, seq, "\u55AE\u4EBA\u623F", names[0] || "", names.slice(1).join("\u3001"), ""]);
+                done.add(r.id);
+              } else if (p.status === "paired" && p.partnerId && p.partnerId !== r.id && byId.has(p.partnerId)) {
+                roomRows.push([t.title, seq, "\u96D9\u4EBA\u623F", namesOf(r), namesOf(byId.get(p.partnerId)), "\u5DF2\u914D\u5C0D"]);
+                done.add(r.id);
+                done.add(p.partnerId);
+              } else if (p.status === "paired") {
+                const names = regTravelerNames(r);
+                roomRows.push([t.title, seq, "\u96D9\u4EBA\u623F", names[0] || "", names.slice(1).join("\u3001"), "\u5DF2\u914D\u5C0D\uFF08\u540C\u7B46\u767B\u8A18\u540C\u884C\u8005\uFF09"]);
+                done.add(r.id);
+              } else if (p.status === "not_registered" || p.status === "not_mutual") {
+                roomRows.push([
+                  t.title,
+                  seq,
+                  "\u96D9\u4EBA\u623F",
+                  namesOf(r),
+                  "\u6307\u5B9A\uFF1A" + (r.roommate_name || ""),
+                  p.status === "not_registered" ? "\u672A\u914D\u5C0D\uFF1A\u540C\u623F\u5BA2\u4EBA\u672A\u767B\u8A18" : "\u672A\u914D\u5C0D\uFF1A\u5C0D\u65B9\u672A\u4E92\u76F8\u6307\u5B9A"
+                ]);
+                done.add(r.id);
+              } else {
+                roomRows.push([t.title, seq, "\u5F85\u5B89\u6392", namesOf(r), "", "\u7531\u9818\u968A\u5B89\u6392\u5F85\u5B89\u6392"]);
+                done.add(r.id);
+              }
+            }
+          }
+        }
+        const sheetTours = selectedTours || await db.all("SELECT * FROM tours ORDER BY departure_date IS NULL,departure_date,id");
+        const usedNames = /* @__PURE__ */ new Set(["\u63A5\u9001\u7E3D\u8868", "\u5206\u623F\u8868"]);
+        const sheetNameFor = (title) => {
+          let base = String(title || "\u5718\u5225").replace(/[\\/?*[\]:]/g, " ").trim().slice(0, 31).trim() || "\u5718\u5225";
+          let name = base;
+          for (let i = 2; usedNames.has(name); i++) {
+            const suffix = " (" + i + ")";
+            name = base.slice(0, 31 - suffix.length) + suffix;
+          }
+          usedNames.add(name);
+          return name;
+        };
+        const sheets = sheetTours.map((t) => ({
+          name: sheetNameFor(t.title),
+          rows: [travelerHeader, ...rowsByTour.get(t.id) || []],
+          widths: travelerWidths,
+          textColumns: travelerTextCols
+        }));
+        sheets.push({ name: "\u5206\u623F\u8868", rows: roomRows, widths: [18, 10, 12, 24, 24, 30] });
+        sheets.push({
+          name: "\u63A5\u9001\u7E3D\u8868",
+          rows: pickupRows,
+          widths: [18, 8, 14, 14, 30, 8, 8, 10, 10, 14, 12, 12, 14, 22, 22],
+          textColumns: [3, 12]
+        });
+        const bytes = buildXlsx(sheets);
+        await auditSafe(
+          db,
+          "admin",
+          admin.id,
+          "export_xlsx",
+          "backup",
+          null,
+          { tourIds: tourIds.length ? tourIds : null, travelers: travelerCount, pickups: pickupRows.length - 1, sheets: sheets.length }
+        );
+        const datePart = taipeiToday().replaceAll("-", "");
+        const fileName = `\u65FA\u65C5\u904A-${tour ? tour.title.replace(/[\\/:*?"<>|]/g, "") : "\u5168\u90E8\u540D\u55AE"}-${datePart}.xlsx`;
+        return securityHeaders(new Response(bytes, { headers: {
+          "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "content-disposition": `attachment; filename="wang-travel-${datePart}.xlsx"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+        } }));
+      }
+      if (method === "GET" && path === "/api/admin/export.csv") {
+        const type = url.searchParams.get("type");
+        let rows;
+        if (type === "pickups") {
+          const data = await db.all(`SELECT t.title,p.leg,r.real_name,c.display_name AS line_name,r.phone,p.address,p.people,p.luggage,p.special_json,p.status,p.pickup_time,
+            v.vehicle_no,v.vehicle_type,v.plate,v.driver_name,v.driver_phone FROM pickup_requests p
+            JOIN tours t ON t.id=p.tour_id JOIN registrations r ON r.id=p.registration_id JOIN customers c ON c.id=p.customer_id
+            LEFT JOIN vehicles v ON v.id=p.vehicle_id ORDER BY t.id,p.leg,p.pickup_time`);
+          rows = [
+            ["\u5718\u5225", "\u6BB5\u5225", "\u5831\u540D\u672C\u540D", "LINE\u540D\u5B57", "\u624B\u6A5F", "\u63A5\u9001\u5730\u5740", "\u4EBA\u6578", "\u884C\u674E", "\u7279\u6B8A\u9700\u6C42", "\u72C0\u614B", "\u63A5\u9001\u6642\u9593", "\u7B2C\u5E7E\u8ECA", "\u8ECA\u578B", "\u8ECA\u724C", "\u53F8\u6A5F", "\u53F8\u6A5F\u96FB\u8A71"],
+            ...data.map((d) => [
+              d.title,
+              d.leg === "out" ? "\u51FA\u767C" : "\u56DE\u7A0B",
+              d.real_name,
+              d.line_name,
+              d.phone,
+              d.address,
+              d.people,
+              d.luggage,
+              parseJson(d.special_json, []).join("\u3001"),
+              d.status,
+              d.pickup_time,
+              d.vehicle_no,
+              d.vehicle_type,
+              d.plate,
+              d.driver_name,
+              d.driver_phone
+            ])
+          ];
+        } else {
+          const data = await db.all(`SELECT r.id,t.title,t.departure_date,r.real_name,c.display_name AS line_name,r.phone,r.people,r.companions,r.companions_json,r.passport_status,r.passport_expiry,r.passport_number,r.taiwan_permit_status,r.taiwan_permit_expiry,r.taiwan_permit_number,r.dietary_json,r.note,r.custom_answers_json,r.deposit_status,r.room_type,r.roommate_name,r.pickup_needed,r.tour_id,r.created_at,(c.line_user_id LIKE 'manual:%') AS is_manual,
+            (SELECT p.address FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_address,
+            (SELECT p.need_type FROM pickup_requests p WHERE p.registration_id=r.id AND p.leg='out') AS pickup_need_type
+            FROM registrations r JOIN tours t ON t.id=r.tour_id JOIN customers c ON c.id=r.customer_id ORDER BY t.id,r.id`);
+          const csvPairing = roomPairingByReg(data);
+          rows = [
+            ["\u5718\u5225", "\u5831\u540D\u672C\u540D", "LINE\u540D\u5B57", "\u624B\u6A5F", "\u4EBA\u6578", "\u540C\u884C\u8005", "\u8B77\u7167\u72C0\u614B", "\u8B77\u7167\u6548\u671F", "\u8B77\u7167\u865F\u78BC", "\u53F0\u80DE\u8B49\u72C0\u614B", "\u53F0\u80DE\u8B49\u6548\u671F", "\u53F0\u80DE\u8B49\u865F\u78BC", "\u540C\u884C\u8005\u5B8C\u6574\u8CC7\u6599", "\u98F2\u98DF\u7981\u5FCC", "\u5099\u8A3B", "\u81EA\u8A02\u6B04\u4F4D\u7B54\u6848", "\u8A02\u91D1\u72C0\u614B", "\u4F4F\u5BBF\u9700\u6C42", "\u6307\u5B9A\u540C\u623F\u5BA2\u4EBA", "\u914D\u5C0D\u72C0\u614B", "\u6A5F\u5834\u63A5\u9001\u9700\u6C42", "\u63A5\u9001\u5730\u5740", "\u4F86\u6E90", "\u767B\u8A18\u6642\u9593"],
+            ...data.map((d) => [
+              d.title,
+              d.real_name,
+              d.line_name,
+              d.phone,
+              d.people,
+              d.companions,
+              assessPassport(d.passport_status, d.passport_expiry, d.departure_date, "\u8B77\u7167").label,
+              d.passport_expiry,
+              d.passport_number || "",
+              assessPassport(d.taiwan_permit_status, d.taiwan_permit_expiry, d.departure_date, "\u53F0\u80DE\u8B49").label,
+              d.taiwan_permit_expiry,
+              d.taiwan_permit_number || "",
+              assessCompanions(parseCompanionsJson(d), d.departure_date).companions.map((c) => `${c.name}\uFF08\u8B77\u7167 ${assessPassport(c.passport_status, c.passport_expiry, d.departure_date, "\u8B77\u7167").label}${c.passport_expiry ? " " + c.passport_expiry : ""}${c.passport_number ? " " + c.passport_number : ""}\uFF1B\u53F0\u80DE\u8B49 ${assessPassport(c.taiwan_permit_status, c.taiwan_permit_expiry, d.departure_date, "\u53F0\u80DE\u8B49").label}${c.taiwan_permit_expiry ? " " + c.taiwan_permit_expiry : ""}${c.taiwan_permit_number ? " " + c.taiwan_permit_number : ""}\uFF09`).join("\u3001"),
+              parseJson(d.dietary_json, []).join("\u3001"),
+              d.note,
+              d.custom_answers_json,
+              d.deposit_status,
+              ROOM_LABELS[d.room_type] || ROOM_LABELS.unspecified,
+              d.roommate_name || "",
+              (csvPairing.get(d.id) || {}).label || "",
+              pickupNeedLabel(d),
+              effectivePickupNeeded(d) === 1 ? d.pickup_address || "" : "",
+              d.is_manual ? "\u624B\u52D5\u767B\u8A18" : "LINE \u767B\u8A18",
+              d.created_at
+            ])
+          ];
+        }
+        await auditSafe(db, "admin", admin.id, "export_csv", "backup", null, { type: type || "registrations" });
+        return securityHeaders(new Response(toCsv(rows), { headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": `attachment; filename="wang-travel-${type === "pickups" ? "pickups" : "registrations"}.csv"`
+        } }));
+      }
+      throw notFound("\u627E\u4E0D\u5230\u5F8C\u53F0 API");
+    }
+    throw notFound("\u627E\u4E0D\u5230\u9801\u9762");
+  } catch (err) {
+    if (err instanceof HttpError) {
+      if (path.startsWith("/api/")) return securityHeaders(json({ ok: false, code: err.code, message: err.message, ...err.data || {} }, err.status));
+      return securityHeaders(html(`<!doctype html><meta charset="utf-8"><title>\u932F\u8AA4</title><p>${err.message.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])}</p><p><a href="/tours">\u56DE\u6700\u65B0\u884C\u7A0B</a></p>`, err.status));
+    }
+    console.error(err);
+    return securityHeaders(json({ ok: false, code: "internal_error", message: "\u7CFB\u7D71\u932F\u8AA4\uFF0C\u8ACB\u7A0D\u5F8C\u518D\u8A66" }, 500));
+  }
+}
+
+// src/worker.js
+var worker_default = {
+  fetch(request, env, ctx) {
+    return handleRequest(request, env);
+  }
+};
+export {
+  worker_default as default
+};
