@@ -1,9 +1,9 @@
 {
-  "version": "0.5.6",
-  "released_at": "2026-12-26T07:18:05.686Z",
-  "changelog": "v0.5.6 機場接送排車頁旅遊團與段別選擇區凍結置頂，往下配車一直看得到目前是哪一團、哪一段（手機電腦都適用）；含 v0.5.5 航空公司下拉選單",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.5.6.js",
-  "bundle_sha256": "4f90ddafabfdde81f4f5d2a11f74f26498454b6156963e03278be61d09c40372",
+  "version": "0.6.2",
+  "released_at": "2026-12-26T07:40:39.898Z",
+  "changelog": "v0.6.2：送機接機同一台車同一位司機同步、接機無時間無順序、登記名單篩選凍結（含 v0.6.1 系統分頁與航線航廈選單）",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.2.js",
+  "bundle_sha256": "8ef1aba6e6c4d74b28ff04572a8f131ace9dafbd4eb135a7389bded81c92564c",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "+dkwZRU+KRHNxIfI91Yc1IRvqaQ/4GbYcSDUH/1dKODdf1AH0ZBsV4/3naybLHc9FknN0E5WJjNdKTe5Fr+YCg=="
+  "signature": "XINUr0N1o2wEaWGTqwIBtqMYfuR/pSgfJux2xSuq7aFPi5D8GGw4MNmC78nVD6gVMTVYYeJvGtUdeQ2Ya2xaAw=="
 }
