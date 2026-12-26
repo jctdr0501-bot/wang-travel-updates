@@ -1,9 +1,9 @@
 {
-  "version": "0.4.6",
-  "released_at": "2026-12-26T06:51:26.939Z",
-  "changelog": "v0.4.6 後台新增版本日誌；配車表常用資訊只留訂車人與電話，機場改在每一團選（桃園／松山／其他手填）",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.6.js",
-  "bundle_sha256": "2bd80c9ad4af5b702a819cec901c632f4afcde83a87102d2a5858abf615bbfd1",
+  "version": "0.4.8",
+  "released_at": "2026-12-26T06:54:49.140Z",
+  "changelog": "v0.4.8 登記名單排版改善（電話完整一行、住宿訂金編輯不擠壓、手機可橫捲）；含 v0.4.7 複製機場接送表單按鈕改名",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.4.8.js",
+  "bundle_sha256": "86adb916df3db30fc3d4aef77478eecef3644702530ec1db9bb18582f6032c2f",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "qA0bcd/abtgX8STExmu6mkJXLIjYLz+FI5Lnsn9Dxaje6ewhhsTcufeqDU94X8xjl/deIKKAp642u335bHMPCQ=="
+  "signature": "dkrNvmfrEvN7atR1IzxxJwuzF+GYPCXqnliBNIfBZ8ql1/cwfykWlnfFEjM3BuTu8DsgBHUYnU2aI8X5HyWgAA=="
 }
