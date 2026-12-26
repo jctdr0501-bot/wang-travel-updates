@@ -1,9 +1,9 @@
 {
-  "version": "0.6.4",
-  "released_at": "2026-12-26T07:50:27.865Z",
-  "changelog": "車型改選填：標籤車型（選填），不填也能建立車輛，通知與配車表不顯示空白車型；必填欄位加星號。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.4.js",
-  "bundle_sha256": "95f3c8ef445b438b5f3aa68bb20c2487750f34ef9e84cb1c4ae4571c325fe648",
+  "version": "0.6.6",
+  "released_at": "2026-12-26T07:53:41.219Z",
+  "changelog": "系統頁系統更新卡移到最上面；分頁列拿掉重新整理資料按鈕",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.6.6.js",
+  "bundle_sha256": "8d628daa10926f8d495e490dc2b42967adefc0e571fab12d4282f59950eb2d73",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "kQHgYE/I+2qoQGBqlWryuwZiFKow+Ce2hsepfShbg9aNiPn+n7bbOPxCeTWvWzH50I53IU/cDQSCz1dbrgW3CA=="
+  "signature": "eZw0ZZeVW8vGLIvOVL5FPKxQSJVj+cZtf9OgmD+b40e57tS65ANoJVN/AgBx3fnXgugtMLiT6hZsvVl+ePGECw=="
 }
