@@ -1,9 +1,9 @@
 {
-  "version": "0.7.1",
-  "released_at": "2026-12-26T12:00:59.392Z",
-  "changelog": "配車表單張傳統格式、航線顯示、報到時間紅字",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.1.js",
-  "bundle_sha256": "ae000ebbf79d4cef9507e44c122d1cdcf10864ae30336fff7eccc260715c70be",
+  "version": "0.7.5",
+  "released_at": "2026-12-26T12:13:37.045Z",
+  "changelog": "分房表單人房黃底藍字粗體",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.5.js",
+  "bundle_sha256": "61090d9abe4eebdf914f78be88491c32758638b979b1d9c27c2d87dc916c3d9d",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "XzPg4ZHFG9plcLp8CvRcybJcme/6wJYfnBXg+Ji7tWTCupFf+EgTI4G6NKke+qU6s+BF7Vcbej1wr8k+tT/QCg=="
+  "signature": "3BBDYQHF88o41PjkdwNmVPdL9rv+JrCa/1g9o/XJFRIaDCpUXo8HEF3f/VPS/ptmcqUoeomkAa76GcCRvGMqCQ=="
 }
