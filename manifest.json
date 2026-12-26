@@ -1,9 +1,9 @@
 {
-  "version": "0.7.10",
-  "released_at": "2026-12-26T13:02:20.290Z",
-  "changelog": "用量提醒只留 LINE 用量，Cloudflare 帳戶用量說明整段拿掉",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.10.js",
-  "bundle_sha256": "b39ee4de36fc4a5211011cc5e02af18af35091f90c96a47844ed2263d0ffa8f7",
+  "version": "0.7.11",
+  "released_at": "2026-12-26T13:10:47.315Z",
+  "changelog": "手機後台全寬修正：內容貼齊螢幕不再只佔左半邊",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.11.js",
+  "bundle_sha256": "b2975ff8dec8b8e746cfeee4da2680aa9910300244b669651ce9b3ba421a2df7",
   "migrations": [
     {
       "id": "0001_init",
@@ -147,5 +147,5 @@
       ]
     }
   ],
-  "signature": "lQYDWyTm7CbOWOgxfpn7PEiNtbGSubE5yizIK58FuSRJ9MFc+vWlv1MgWybJwluvhJYy45anixTs3b7fi0pADA=="
+  "signature": "szU02osGrXtJOQ7Xk9HA3YcIkpE5G5Pw8XHMrUIzne2LejlyuxT8Qhf0ofW3/QMbr8df26h9AJ+QAzvrDhfvBA=="
 }
