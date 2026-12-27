@@ -1,9 +1,9 @@
 {
-  "version": "0.7.14",
-  "released_at": "2026-12-27T12:39:59.003Z",
-  "changelog": "配車 LINE 直接確認、配車表六欄表頭與順序唯一、航班出發-抵達、Excel 照原生 2013 結構修正編輯卡住",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.14.js",
-  "bundle_sha256": "ab2b67ec1e5ba750393c87f103941f5155a6e0e04e6410d433b35a07bddda13e",
+  "version": "0.7.15",
+  "released_at": "2026-12-27T12:47:24.044Z",
+  "changelog": "新增配車表表頭分頁（排車前面）：航班確定後再填表頭，旅遊團編輯拿掉航班欄位，資料同一份不清空。",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.15.js",
+  "bundle_sha256": "cd93b9f05895e14764e246f80e0c87be1de2d8658fa9820ff03388154c16fb13",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "qs1bBvSRcBUjtkv3n7UjSgIm/1694USBazI/NRAz0PXi39eDy3lPkGZkzcZcLu4j4Yodtbq24IlBcCiKyuv6Cg=="
+  "signature": "iBwYkdrgya/5udH0OR3mpChqGk8TCEJSbssQNnyTn/JTdDMht1p5e4ZrjHRoIplleD2kTZc1ciD/TzqlFkcnBQ=="
 }
