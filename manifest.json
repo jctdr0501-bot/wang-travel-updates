@@ -1,9 +1,9 @@
 {
-  "version": "0.7.23",
-  "released_at": "2026-12-27T13:35:47.698Z",
-  "changelog": "系統分頁 Google 表單待確認移到最底下",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.23.js",
-  "bundle_sha256": "30113055e56e83a9e08cc35f7530d99e99e767ef0e47b80133df6dd614e28c9a",
+  "version": "0.7.24",
+  "released_at": "2026-12-27T13:42:55.256Z",
+  "changelog": "LINE配車訊息電話行改一般文字，按鈕改☎撥打司機電話",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.24.js",
+  "bundle_sha256": "02883cf4a377d4dd3b26bd1e123b51bfc9bc6da52770819c16e51070f2adc10e",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "7oCFbCR9Fv8VlMB9nQmu0wyhgIhCRsgPtiVq6AUHhwKERUAnrcEs9AA0u82G5DhZ6Jbl0UL8owbjdJ5AcqWZDg=="
+  "signature": "Rp05ZXE4gQGOKSfCr4JkAkawY1c4jefaV5V+lJwYGgSnixluE95L5FV4WKtf3io/kYw3JNaeD+ABDhJt9jiXDQ=="
 }
