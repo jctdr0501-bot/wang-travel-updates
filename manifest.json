@@ -1,9 +1,9 @@
 {
-  "version": "0.7.17",
-  "released_at": "2026-12-27T13:12:46.296Z",
-  "changelog": "登記名單機場接送欄顯示送機/接機通知狀態標籤：已通知、已確認時間、待通知、待排車",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.17.js",
-  "bundle_sha256": "4f067688918ccf50c4cb518a60beb2bb6f6081b5153c8d7bbb79637f5e5ff137",
+  "version": "0.7.18",
+  "released_at": "2026-12-27T13:18:35.654Z",
+  "changelog": "LINE 配車訊息司機電話可點撥打（電話文字＋撥打按鈕，送機接機都有）；後台電話一律可點撥打",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.18.js",
+  "bundle_sha256": "7870417b63e2cc42a94c77824ed719612c4e31e872d4fb177291e07201442ad2",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "g4QF9rm1PH4Sf+U7CUQ8cqD+Gf3SWtvFCR9CeV2NQkbKVtkQyn4jqMfu7P2I1s8xlB10Pj8NRmfcmkoNRvFkDQ=="
+  "signature": "tQvBUA8s8wLUu/roNkoFQcGb5uh64qX9VB3lzvBslPTimTxovreTDjcV3FnMbAmGT5v0kGutl2O+NRntx5f1Ag=="
 }
