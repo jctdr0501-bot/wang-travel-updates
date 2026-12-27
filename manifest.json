@@ -1,9 +1,9 @@
 {
-  "version": "0.7.16",
-  "released_at": "2026-12-27T13:04:48.420Z",
-  "changelog": "v0.7.16：車次編號同團不可重複、跳過第4車（不吉利，自動編號1、2、3、5、6，手動填第4車擋下，既有第4車提醒改編號）；送機順序依時間自動、客人卡片即時移動。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.16.js",
-  "bundle_sha256": "8bba560e68d135a0860ebf3830d804331173cbe0c3a02fb2485648dbe309334b",
+  "version": "0.7.17",
+  "released_at": "2026-12-27T13:12:46.296Z",
+  "changelog": "登記名單機場接送欄顯示送機/接機通知狀態標籤：已通知、已確認時間、待通知、待排車",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.17.js",
+  "bundle_sha256": "4f067688918ccf50c4cb518a60beb2bb6f6081b5153c8d7bbb79637f5e5ff137",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "zvnTWiEzLrCNFhf4KDMBRSZgGX0gToZazl9mP1m9APpxGYhJLLXU19d5i/d79GrAP7X9I1L66uJ2nWEatcr8Bg=="
+  "signature": "g4QF9rm1PH4Sf+U7CUQ8cqD+Gf3SWtvFCR9CeV2NQkbKVtkQyn4jqMfu7P2I1s8xlB10Pj8NRmfcmkoNRvFkDQ=="
 }
