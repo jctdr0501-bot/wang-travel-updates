@@ -1,9 +1,9 @@
 {
-  "version": "0.7.19",
-  "released_at": "2026-12-27T13:24:38.446Z",
-  "changelog": "接送狀態標籤文字與顏色定案",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.19.js",
-  "bundle_sha256": "99fd5eb90d7b9fa4eaaca2514105cec1ae9aa60b338978337a6febfbd22e71fa",
+  "version": "0.7.22",
+  "released_at": "2026-12-27T13:33:25.804Z",
+  "changelog": "Excel 檔名改團員名單與配車表：單團旺旅遊-團名 團員名單.xlsx，多團含團數日期，配車表旺旅遊-團名 配車表.xlsx",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.22.js",
+  "bundle_sha256": "2fc23437575de3dc233c5526fb666c9b3527a6975a5b6ec5ba6d8464af5ac1b2",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "Nid3tZzicMkXTUCnEJ58oFcEejxgAHj09wKXizBmItOdciY3mgTGeYmKpzZPVzhN/Y/XDsBuhbNz7PxRPukBAg=="
+  "signature": "mM0qAfVQ2E/XJHUvMmzU7ftxDPO4EeAwR/LtxN4sZp88T+DB2N2e3HtkFlbEQO24tj9bSm4g65xc3dBB4UseBQ=="
 }
