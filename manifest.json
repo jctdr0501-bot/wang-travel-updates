@@ -1,9 +1,9 @@
 {
-  "version": "0.7.13",
-  "released_at": "2026-12-26T13:18:09.419Z",
-  "changelog": "旅遊團刪除按鈕與確認彈窗；更新成功自動刷新",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.13.js",
-  "bundle_sha256": "a780088aa8070a223ac949b0e68ef7cdbc7e4220208592224df6e30d9712d4b1",
+  "version": "0.7.14",
+  "released_at": "2026-12-27T12:39:59.003Z",
+  "changelog": "配車 LINE 直接確認、配車表六欄表頭與順序唯一、航班出發-抵達、Excel 照原生 2013 結構修正編輯卡住",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.14.js",
+  "bundle_sha256": "ab2b67ec1e5ba750393c87f103941f5155a6e0e04e6410d433b35a07bddda13e",
   "migrations": [
     {
       "id": "0001_init",
@@ -145,7 +145,15 @@
         "ALTER TABLE tours ADD COLUMN self_arrive_info TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE pickup_requests ADD COLUMN sort_order INTEGER"
       ]
+    },
+    {
+      "id": "0015_flight_arrive_time",
+      "sql": "ALTER TABLE tours ADD COLUMN out_flight_arrive_time TEXT NOT NULL DEFAULT ''\nALTER TABLE tours ADD COLUMN back_flight_arrive_time TEXT NOT NULL DEFAULT ''",
+      "statements": [
+        "ALTER TABLE tours ADD COLUMN out_flight_arrive_time TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tours ADD COLUMN back_flight_arrive_time TEXT NOT NULL DEFAULT ''"
+      ]
     }
   ],
-  "signature": "W2PQLSSsfL+K7/dlyiorCdZWg/RFzG1eqOYkzUtNNyhcdSgimmARELVHFhi/pLZEfta8mFkyL7ghaJcWIF5kDQ=="
+  "signature": "qs1bBvSRcBUjtkv3n7UjSgIm/1694USBazI/NRAz0PXi39eDy3lPkGZkzcZcLu4j4Yodtbq24IlBcCiKyuv6Cg=="
 }
