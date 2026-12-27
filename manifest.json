@@ -1,9 +1,9 @@
 {
-  "version": "0.7.15",
-  "released_at": "2026-12-27T12:47:24.044Z",
-  "changelog": "新增配車表表頭分頁（排車前面）：航班確定後再填表頭，旅遊團編輯拿掉航班欄位，資料同一份不清空。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.15.js",
-  "bundle_sha256": "cd93b9f05895e14764e246f80e0c87be1de2d8658fa9820ff03388154c16fb13",
+  "version": "0.7.16",
+  "released_at": "2026-12-27T13:04:48.420Z",
+  "changelog": "v0.7.16：車次編號同團不可重複、跳過第4車（不吉利，自動編號1、2、3、5、6，手動填第4車擋下，既有第4車提醒改編號）；送機順序依時間自動、客人卡片即時移動。",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.16.js",
+  "bundle_sha256": "8bba560e68d135a0860ebf3830d804331173cbe0c3a02fb2485648dbe309334b",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "iBwYkdrgya/5udH0OR3mpChqGk8TCEJSbssQNnyTn/JTdDMht1p5e4ZrjHRoIplleD2kTZc1ciD/TzqlFkcnBQ=="
+  "signature": "zvnTWiEzLrCNFhf4KDMBRSZgGX0gToZazl9mP1m9APpxGYhJLLXU19d5i/d79GrAP7X9I1L66uJ2nWEatcr8Bg=="
 }
