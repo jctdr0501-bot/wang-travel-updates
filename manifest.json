@@ -1,9 +1,9 @@
 {
-  "version": "0.7.25",
-  "released_at": "2026-12-27T13:57:48.541Z",
-  "changelog": "排車客人卡新增手動補發：發送送機通知／發送接機通知單一補發，確認扣1則、已通知重發提醒、未排車地址待補無LINE停用提示",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.25.js",
-  "bundle_sha256": "a1c9c463aee9df70e18f92fa155e11793a2008c609664a967f44f02651343b12",
+  "version": "0.7.26",
+  "released_at": "2026-12-27T14:07:34.973Z",
+  "changelog": "電腦版排車客人卡底部：手動補發與發送送機/接機通知移到右邊空白區，編輯/刪除接送維持左下；手機版維持上下堆疊。",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.26.js",
+  "bundle_sha256": "cee1fd71fe2190ca3d5d0c31cf891b0362595a9b2dc2bb9fa1dab9dad8f484f6",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "IFaGdoLn6WWgFu5n1Us97QAR2okeDPed1zf0j6Nw74vVIOd3Ytz7lK/MLZvsBxoQ3FrJnupHXBRiqvV3+yxsBQ=="
+  "signature": "TLdTPMaZaR9uUYG6P0p09SOQyDWfJRxqmBrpyzbsB5k26rvOJHwdHdrHTgVSP/Pkw0n7e0Iua9f6kiqMu87DCg=="
 }
