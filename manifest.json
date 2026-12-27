@@ -1,9 +1,9 @@
 {
-  "version": "0.7.22",
-  "released_at": "2026-12-27T13:33:25.804Z",
-  "changelog": "Excel 檔名改團員名單與配車表：單團旺旅遊-團名 團員名單.xlsx，多團含團數日期，配車表旺旅遊-團名 配車表.xlsx",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.22.js",
-  "bundle_sha256": "2fc23437575de3dc233c5526fb666c9b3527a6975a5b6ec5ba6d8464af5ac1b2",
+  "version": "0.7.23",
+  "released_at": "2026-12-27T13:35:47.698Z",
+  "changelog": "系統分頁 Google 表單待確認移到最底下",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.23.js",
+  "bundle_sha256": "30113055e56e83a9e08cc35f7530d99e99e767ef0e47b80133df6dd614e28c9a",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "mM0qAfVQ2E/XJHUvMmzU7ftxDPO4EeAwR/LtxN4sZp88T+DB2N2e3HtkFlbEQO24tj9bSm4g65xc3dBB4UseBQ=="
+  "signature": "7oCFbCR9Fv8VlMB9nQmu0wyhgIhCRsgPtiVq6AUHhwKERUAnrcEs9AA0u82G5DhZ6Jbl0UL8owbjdJ5AcqWZDg=="
 }
