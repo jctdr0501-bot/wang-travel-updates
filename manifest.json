@@ -1,9 +1,9 @@
 {
-  "version": "0.7.18",
-  "released_at": "2026-12-27T13:18:35.654Z",
-  "changelog": "LINE 配車訊息司機電話可點撥打（電話文字＋撥打按鈕，送機接機都有）；後台電話一律可點撥打",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.18.js",
-  "bundle_sha256": "7870417b63e2cc42a94c77824ed719612c4e31e872d4fb177291e07201442ad2",
+  "version": "0.7.19",
+  "released_at": "2026-12-27T13:24:38.446Z",
+  "changelog": "接送狀態標籤文字與顏色定案",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.19.js",
+  "bundle_sha256": "99fd5eb90d7b9fa4eaaca2514105cec1ae9aa60b338978337a6febfbd22e71fa",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "tQvBUA8s8wLUu/roNkoFQcGb5uh64qX9VB3lzvBslPTimTxovreTDjcV3FnMbAmGT5v0kGutl2O+NRntx5f1Ag=="
+  "signature": "Nid3tZzicMkXTUCnEJ58oFcEejxgAHj09wKXizBmItOdciY3mgTGeYmKpzZPVzhN/Y/XDsBuhbNz7PxRPukBAg=="
 }
