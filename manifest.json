@@ -1,9 +1,9 @@
 {
-  "version": "0.7.24",
-  "released_at": "2026-12-27T13:42:55.256Z",
-  "changelog": "LINE配車訊息電話行改一般文字，按鈕改☎撥打司機電話",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.24.js",
-  "bundle_sha256": "02883cf4a377d4dd3b26bd1e123b51bfc9bc6da52770819c16e51070f2adc10e",
+  "version": "0.7.25",
+  "released_at": "2026-12-27T13:57:48.541Z",
+  "changelog": "排車客人卡新增手動補發：發送送機通知／發送接機通知單一補發，確認扣1則、已通知重發提醒、未排車地址待補無LINE停用提示",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.25.js",
+  "bundle_sha256": "a1c9c463aee9df70e18f92fa155e11793a2008c609664a967f44f02651343b12",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "Rp05ZXE4gQGOKSfCr4JkAkawY1c4jefaV5V+lJwYGgSnixluE95L5FV4WKtf3io/kYw3JNaeD+ABDhJt9jiXDQ=="
+  "signature": "IFaGdoLn6WWgFu5n1Us97QAR2okeDPed1zf0j6Nw74vVIOd3Ytz7lK/MLZvsBxoQ3FrJnupHXBRiqvV3+yxsBQ=="
 }
