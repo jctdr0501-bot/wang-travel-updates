@@ -1,9 +1,9 @@
 {
-  "version": "0.7.26",
-  "released_at": "2026-12-27T14:07:34.973Z",
-  "changelog": "電腦版排車客人卡底部：手動補發與發送送機/接機通知移到右邊空白區，編輯/刪除接送維持左下；手機版維持上下堆疊。",
-  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.26.js",
-  "bundle_sha256": "cee1fd71fe2190ca3d5d0c31cf891b0362595a9b2dc2bb9fa1dab9dad8f484f6",
+  "version": "0.7.27",
+  "released_at": "2026-12-27T14:11:57.326Z",
+  "changelog": "車輛依車次編號數字排序",
+  "bundle_url": "https://jctdr0501-bot.github.io/wang-travel-updates/bundle-v0.7.27.js",
+  "bundle_sha256": "8ea6c32498e7f50c7c200aaec7cf180df545f00a711e279a43ebb45b566d91c3",
   "migrations": [
     {
       "id": "0001_init",
@@ -155,5 +155,5 @@
       ]
     }
   ],
-  "signature": "TLdTPMaZaR9uUYG6P0p09SOQyDWfJRxqmBrpyzbsB5k26rvOJHwdHdrHTgVSP/Pkw0n7e0Iua9f6kiqMu87DCg=="
+  "signature": "J3ND2xCjY22ZtZFLoHErGJ/FgeaUHzFze7HcIqRBdpFyDTU/Ap6MnzAeAJAfNWs492VETWvI6gcDB3nLxCSiAw=="
 }
